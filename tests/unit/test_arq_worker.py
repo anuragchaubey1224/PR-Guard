@@ -9,6 +9,7 @@ would still pass after someone changed the setting and not the wiring.
 import asyncio
 import contextlib
 import logging
+import signal
 from collections.abc import Iterator
 from typing import Any
 
@@ -16,7 +17,7 @@ import pytest
 
 import app.worker.arq_worker as worker_module
 from app.core.config import Settings
-from app.core.exceptions import ConfigurationError
+from app.core.exceptions import ConfigurationError, DockerUnavailableError
 from app.core.redaction import Redactor
 from app.db import repositories
 from app.db.session import Database
@@ -24,11 +25,13 @@ from app.worker.arq_worker import (
     CONTAINER_SLOT_KEY,
     DATABASE_KEY,
     DISPATCHER_TASK_KEY,
+    DRAINING_KEY,
     HEARTBEAT_TASK_KEY,
     MAX_CONCURRENT_CONTAINERS,
     MAX_CONCURRENT_JOBS,
     QUEUE_KEY,
     REDACTOR_KEY,
+    RUNNER_KEY,
     SETTINGS_KEY,
     WORKER_NAME,
     WorkerCtx,
@@ -42,6 +45,7 @@ from app.worker.arq_worker import (
     startup,
     worker_settings,
 )
+from app.worker.outbox_dispatcher import run_dispatcher
 
 pytestmark = pytest.mark.unit
 
@@ -324,3 +328,105 @@ class TestTheHeartbeat:
         written = await self._beat_once(monkeypatch, dispatcher_done=False, failing=True)
 
         assert len(written) > 1
+
+
+class TestTheDrain:
+    """Stop claiming, finish what is running, leave nothing behind.
+
+    The ordering is what makes this worth testing: ARQ waits `job_completion_wait` for the
+    running job *before* it calls `on_shutdown`, so anything that waits for shutdown to act
+    acts a minute too late.
+    """
+
+    async def test_the_flag_exists_from_startup(self) -> None:
+        ctx = await started()
+        try:
+            assert isinstance(ctx[DRAINING_KEY], asyncio.Event)
+            assert not ctx[DRAINING_KEY].is_set()
+        finally:
+            await shutdown(ctx)
+
+    async def test_a_signal_stops_the_claiming_without_waiting_for_shutdown(self) -> None:
+        """The whole point of the handler.
+
+        Sent to this process, which is also what a container runtime sends on `docker stop`.
+        The assertion is on the flag rather than on the dispatcher's exit, because the loop
+        reads it at the top of its next pass and the test should not depend on the schedule.
+        """
+        ctx = await started()
+        try:
+            signal.raise_signal(signal.SIGTERM)
+            # One loop turn is not enough: asyncio delivers signals through a wakeup pipe, so
+            # the callback runs on a later iteration than the one that raised it.
+            await asyncio.sleep(0.05)
+            assert ctx[DRAINING_KEY].is_set()
+        finally:
+            await shutdown(ctx)
+
+    async def test_the_dispatcher_stops_claiming_once_the_flag_is_set(self) -> None:
+        """Returns, rather than being cancelled into it.
+
+        A dispatcher that had to be cancelled might be cancelled mid-transaction; one that
+        returns has finished its pass, and the rows it claimed are either enqueued or rolled
+        back.
+        """
+        draining = asyncio.Event()
+        database = Database.create(settings(), application_name="drain-test")
+        task = asyncio.create_task(run_dispatcher(database, FakeQueue(), settings(), draining))
+        await asyncio.sleep(0)
+
+        draining.set()
+        await asyncio.wait_for(task, timeout=5)
+
+        assert task.done()
+        assert not task.cancelled()
+        await database.dispose()
+
+    async def test_shutdown_sets_it_even_with_no_handler(self) -> None:
+        """The fallback path, for a loop that cannot take signal handlers.
+
+        Without it, a worker shut down by anything other than a signal -- a test, an embedded
+        runner, a supervisor calling the coroutine -- would dispose the engine while the
+        dispatcher was still opening transactions on it.
+        """
+        ctx = await started()
+        ctx[DRAINING_KEY].clear()
+
+        await shutdown(ctx)
+
+        assert ctx[DRAINING_KEY].is_set()
+
+    async def test_the_last_sweep_spares_nothing(self) -> None:
+        """No grace period on the way out.
+
+        The periodic sweep spares a container younger than a job timeout, because a running
+        container usually belongs to a running job. By shutdown ARQ has already waited for
+        the job, so anything still running is an orphan holding 256 MB of a 1 GB host.
+        """
+        ctx = await started()
+        asked: list[float] = []
+
+        async def _remove(*, running_grace_seconds: float) -> int:
+            asked.append(running_grace_seconds)
+            return 1
+
+        runner = ctx[RUNNER_KEY]
+        runner.remove_stale_containers = _remove
+
+        await shutdown(ctx)
+
+        assert asked == [0]
+
+    async def test_an_unreachable_docker_does_not_stop_the_shutdown(self) -> None:
+        """A worker that refused to stop could not be restarted to fix Docker."""
+        ctx = await started()
+
+        async def _remove(*, running_grace_seconds: float) -> int:
+            raise DockerUnavailableError("no daemon")
+
+        runner = ctx[RUNNER_KEY]
+        runner.remove_stale_containers = _remove
+
+        await shutdown(ctx)
+
+        assert ctx[DATABASE_KEY] is not None

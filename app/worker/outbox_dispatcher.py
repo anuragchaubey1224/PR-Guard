@@ -162,8 +162,13 @@ async def dispatch_once(database: Database, queue: JobQueue, settings: Settings)
     )
 
 
-async def run_dispatcher(database: Database, queue: JobQueue, settings: Settings) -> None:
-    """Poll until cancelled.
+async def run_dispatcher(
+    database: Database,
+    queue: JobQueue,
+    settings: Settings,
+    draining: asyncio.Event | None = None,
+) -> None:
+    """Poll until cancelled, or until the process is asked to stop claiming.
 
     This loop must not end for any reason but cancellation. If it exits, every job committed
     from then on sits in the outbox and nothing ever runs it, while the API goes on answering
@@ -172,6 +177,12 @@ async def run_dispatcher(database: Database, queue: JobQueue, settings: Settings
 
     A pass that filled its batch does not sleep: a backlog drained at one event per poll
     interval would take minutes to clear after Redis came back.
+
+    `draining` is set the moment the process is asked to shut down, which is well before ARQ
+    calls `on_shutdown` -- it waits for the running job first. Without it this loop would go
+    on marking outbox rows dispatched for a worker that is on its way out, and each one would
+    sit in Redis with its row already claimed, invisible to the next pass of any worker.
+    Claiming stops here; the job already running is left to finish.
     """
     logger.info(
         "dispatcher started",
@@ -179,6 +190,9 @@ async def run_dispatcher(database: Database, queue: JobQueue, settings: Settings
     )
     try:
         while True:
+            if draining is not None and draining.is_set():
+                logger.info("dispatcher stopped claiming; the worker is draining")
+                return
             try:
                 outcome = await dispatch_once(database, queue, settings)
             except asyncio.CancelledError:

@@ -12,7 +12,9 @@ module-level app in `app.main`.
 """
 
 import asyncio
+import contextlib
 import logging
+import signal
 from collections.abc import MutableMapping
 from typing import TYPE_CHECKING, Any, Final, cast
 
@@ -20,7 +22,7 @@ from arq import run_worker
 from arq.connections import RedisSettings
 
 from app.core.config import Settings, get_settings
-from app.core.exceptions import ConfigurationError
+from app.core.exceptions import ConfigurationError, DockerUnavailableError
 from app.core.logging import configure_logging
 from app.core.ports import JobQueue
 from app.core.redaction import Redactor
@@ -49,6 +51,7 @@ HEARTBEAT_TASK_KEY: Final = "prguard_heartbeat_task"
 JANITOR_TASK_KEY: Final = "prguard_janitor_task"
 RUNNER_KEY: Final = "prguard_runner"
 PORTS_KEY: Final = "prguard_ports"
+DRAINING_KEY: Final = "prguard_draining"
 
 QUEUE_KEY: Final = "redis"
 """ARQ's own key. It fills this before calling `on_startup`, which is what lets the
@@ -212,8 +215,12 @@ async def startup(ctx: WorkerCtx) -> None:
     # The dispatcher lives inside this process rather than in a container of its own: one
     # worker is all a 1 GB host affords, and a second service for a one-second poll would cost
     # more memory than the work it does.
+    draining = asyncio.Event()
+    ctx[DRAINING_KEY] = draining
+    _stop_claiming_on_a_signal(draining)
     dispatcher = asyncio.create_task(
-        run_dispatcher(database_of(ctx), queue_of(ctx), settings), name="prguard-dispatcher"
+        run_dispatcher(database_of(ctx), queue_of(ctx), settings, draining),
+        name="prguard-dispatcher",
     )
     ctx[DISPATCHER_TASK_KEY] = dispatcher
     ctx[HEARTBEAT_TASK_KEY] = asyncio.create_task(
@@ -251,12 +258,47 @@ async def startup(ctx: WorkerCtx) -> None:
     )
 
 
+def _stop_claiming_on_a_signal(draining: asyncio.Event) -> None:
+    """Set the flag the moment the process is asked to stop.
+
+    ARQ waits `job_completion_wait` for the running job before it calls `on_shutdown`, so a
+    flag set there would be set a minute too late: the dispatcher would spend the whole drain
+    claiming work for a worker that is leaving. The handler is additive -- it sets the event
+    and nothing else, leaving ARQ's own handler to run the drain -- because taking over the
+    signal would be taking over the shutdown.
+
+    Best effort: outside the main thread, and on a loop with no signal support, there is no
+    handler to install and the flag is set by `shutdown` instead.
+    """
+    loop = asyncio.get_running_loop()
+    for number in (signal.SIGINT, signal.SIGTERM):
+        try:
+            previous = signal.getsignal(number)
+            loop.add_signal_handler(number, _on_signal, draining, number, previous)
+        except (NotImplementedError, RuntimeError, ValueError):
+            logger.debug("no signal handler for %s; draining will begin at shutdown", number)
+
+
+def _on_signal(draining: asyncio.Event, number: int, previous: object) -> None:
+    """Set the flag, then let whoever had the signal have it."""
+    draining.set()
+    if callable(previous):
+        previous(number, None)
+
+
 async def shutdown(ctx: WorkerCtx) -> None:
     """Close what startup opened.
 
     ARQ has already waited `job_completion_wait` for the running job by the time this is
     called, so disposing the pool here cannot pull the connection out from under it.
     """
+    # First, in case no signal handler could be installed. Setting an event twice is free,
+    # and a dispatcher still claiming while the engine is disposed is not.
+    draining = ctx.get(DRAINING_KEY)
+    if isinstance(draining, asyncio.Event):
+        draining.set()
+    _release_signal_handlers()
+
     # Background tasks first, engine last. Both of them hold sessions from this pool.
     await _stop(ctx.get(JANITOR_TASK_KEY), "the janitor")
     await _stop(ctx.get(HEARTBEAT_TASK_KEY), "the heartbeat")
@@ -264,6 +306,7 @@ async def shutdown(ctx: WorkerCtx) -> None:
 
     runner = ctx.get(RUNNER_KEY)
     if isinstance(runner, DockerRunner):
+        await _leave_no_containers(runner)
         await runner.aclose()
 
     await _close_ports(ctx)
@@ -272,6 +315,41 @@ async def shutdown(ctx: WorkerCtx) -> None:
     if isinstance(database, Database):
         await database.dispose()
     logger.info("worker stopped")
+
+
+def _release_signal_handlers() -> None:
+    """Give the signals back to whoever had them.
+
+    The handlers are installed on the running loop, which outlives this worker in an embedded
+    or test process. Leaving them set would mean a later signal setting an event belonging to
+    a worker that no longer exists.
+    """
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:  # pragma: no cover -- shutdown always runs on a loop
+        return
+    for number in (signal.SIGINT, signal.SIGTERM):
+        with contextlib.suppress(NotImplementedError, RuntimeError, ValueError):
+            loop.remove_signal_handler(number)
+
+
+async def _leave_no_containers(runner: DockerRunner) -> None:
+    """One last sweep, with no grace period.
+
+    The periodic sweep spares anything younger than a job timeout, because a running
+    container usually belongs to a running job. At shutdown that reasoning is inverted: ARQ
+    has already waited for the job, so anything still running is an orphan, and leaving it
+    would hold 256 MB of a 1 GB host until somebody notices.
+    """
+    try:
+        removed = await runner.remove_stale_containers(running_grace_seconds=0)
+    except DockerUnavailableError:
+        # Logged, not raised. A worker that refused to stop because Docker was unreachable
+        # would be a worker that cannot be restarted to fix Docker.
+        logger.warning("could not sweep containers on the way out; Docker is unreachable")
+        return
+    if removed:
+        logger.warning("removed containers left behind by the drain", extra={"count": removed})
 
 
 def _secret_values(settings: Settings) -> tuple[str | None, ...]:
