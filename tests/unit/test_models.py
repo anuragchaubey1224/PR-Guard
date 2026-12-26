@@ -32,7 +32,16 @@ EXPECTED_TABLES = {
     "agent_runs",
     "audit_events",
     "pr_reports",
+    "worker_heartbeats",
 }
+
+PROCESS_STATE_TABLES = {"worker_heartbeats"}
+"""Tables that describe a process rather than a pull request.
+
+Exempt from two of the guards below, and only these two. They hold one row per worker name,
+rewritten in place, so they neither grow with traffic nor belong to any job. Everything else
+in the schema is job state and must satisfy both rules.
+"""
 
 
 def columns_of_type[T](
@@ -52,9 +61,23 @@ class TestShape:
         assert set(TABLES) == EXPECTED_TABLES
 
     def test_every_table_records_when_its_row_appeared(self) -> None:
-        # Retention sweeps by age, so a table without this cannot be pruned.
-        missing = [name for name, table in TABLES.items() if "created_at" not in table.columns]
+        # Retention sweeps by age, so a table without this cannot be pruned. Process state is
+        # exempt because it is rewritten in place and never accumulates -- there is nothing
+        # for a sweep to remove.
+        missing = [
+            name
+            for name, table in TABLES.items()
+            if name not in PROCESS_STATE_TABLES and "created_at" not in table.columns
+        ]
         assert missing == []
+
+    def test_process_state_is_capped_instead_of_pruned(self) -> None:
+        # What earns the exemption above: a unique key, so the table has a fixed number of
+        # rows rather than an unpruned backlog.
+        for name in PROCESS_STATE_TABLES:
+            table = TABLES[name]
+            unique = [c for c in table.constraints if isinstance(c, UniqueConstraint)]
+            assert unique, f"{name} is exempt from retention but has nothing capping its size"
 
     def test_every_timestamp_keeps_its_offset(self) -> None:
         naive = [
@@ -166,7 +189,8 @@ class TestConstraintsEncodeInvariants:
 
     def test_child_rows_follow_their_job(self) -> None:
         for name, table in TABLES.items():
-            if name == "pr_jobs":
+            # Process state belongs to no job, so there is nothing for it to cascade from.
+            if name == "pr_jobs" or name in PROCESS_STATE_TABLES:
                 continue
             foreign_keys = [c for c in table.constraints if isinstance(c, ForeignKeyConstraint)]
             assert foreign_keys, f"{name} is not attached to a job"

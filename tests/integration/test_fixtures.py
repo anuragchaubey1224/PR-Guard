@@ -32,9 +32,11 @@ def a_job(delivery_id: str = SHARED_DELIVERY_ID) -> repo.NewJob:
 
 
 class TestSchema:
-    async def test_the_database_is_migrated_to_head(self, db_session: AsyncSession) -> None:
+    async def test_the_database_is_migrated_to_head(
+        self, db_session: AsyncSession, expected_head: str
+    ) -> None:
         revision = await db_session.scalar(text("SELECT version_num FROM alembic_version"))
-        assert revision == "0001"
+        assert revision == expected_head
 
     async def test_the_server_uses_the_production_connection_ceiling(
         self, db_session: AsyncSession

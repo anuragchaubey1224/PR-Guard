@@ -42,7 +42,7 @@ from app.core.enums import (
 )
 from app.core.exceptions import FailureClass, IllegalStateTransitionError
 from app.core.redaction import Redactor
-from app.db.models import AuditEvent, OutboxEvent, PRJob, SandboxRun
+from app.db.models import AuditEvent, OutboxEvent, PRJob, SandboxRun, WorkerHeartbeat
 
 OUTBOX_BACKOFF_BASE_SECONDS: Final = 1.0
 """First retry delay. The cap is configurable; this is the shape of the curve."""
@@ -337,6 +337,39 @@ async def supersede_open_jobs(
         .execution_options(synchronize_session=False)
     )
     return list(result.scalars().all())
+
+
+async def record_heartbeat(
+    session: AsyncSession, *, worker_name: str, dispatcher_alive: bool
+) -> None:
+    """Report that this worker is alive, rewriting its single row.
+
+    An upsert rather than an insert: the question asked of a heartbeat is only ever how long
+    ago the last one was, so keeping the history would grow a table nobody reads.
+
+    Deliberately carries no "last dispatched" time. Every outbox event already records its own
+    `dispatched_at`, and a column here that only the heartbeat could fill would have stayed
+    null forever.
+    """
+    statement = insert(WorkerHeartbeat).values(
+        worker_name=worker_name,
+        last_seen_at=func.now(),
+        dispatcher_alive=dispatcher_alive,
+    )
+    await session.execute(
+        statement.on_conflict_do_update(
+            index_elements=["worker_name"],
+            set_={"last_seen_at": func.now(), "dispatcher_alive": dispatcher_alive},
+        )
+    )
+
+
+async def get_heartbeat(session: AsyncSession, worker_name: str) -> WorkerHeartbeat | None:
+    """The last report from a named worker, for a health endpoint to judge."""
+    result = await session.execute(
+        select(WorkerHeartbeat).where(WorkerHeartbeat.worker_name == worker_name)
+    )
+    return result.scalar_one_or_none()
 
 
 async def append_audit_event(

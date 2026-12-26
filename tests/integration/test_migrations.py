@@ -74,13 +74,15 @@ class TestUpgradeAndDowngrade:
         finally:
             await engine.dispose()
 
-    async def test_the_head_revision_is_recorded(self, throwaway_database: str) -> None:
+    async def test_the_head_revision_is_recorded(
+        self, throwaway_database: str, expected_head: str
+    ) -> None:
         engine = create_async_engine(throwaway_database, poolclass=NullPool)
         try:
             await asyncio.to_thread(upgrade_to_head, throwaway_database)
             async with engine.connect() as connection:
                 recorded = await connection.scalar(text("SELECT version_num FROM alembic_version"))
-            assert recorded == "0001"
+            assert recorded == expected_head
         finally:
             await engine.dispose()
 

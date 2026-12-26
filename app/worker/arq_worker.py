@@ -14,7 +14,7 @@ module-level app in `app.main`.
 import asyncio
 import logging
 from collections.abc import MutableMapping
-from typing import Any, Final
+from typing import Any, Final, cast
 
 from arq import run_worker
 from arq.connections import RedisSettings
@@ -22,8 +22,11 @@ from arq.connections import RedisSettings
 from app.core.config import Settings, get_settings
 from app.core.exceptions import ConfigurationError
 from app.core.logging import configure_logging
+from app.core.ports import JobQueue
 from app.core.redaction import Redactor
+from app.db import repositories as repo
 from app.db.session import Database
+from app.worker.outbox_dispatcher import run_dispatcher
 
 logger = logging.getLogger(__name__)
 
@@ -36,6 +39,22 @@ SETTINGS_KEY: Final = "prguard_settings"
 DATABASE_KEY: Final = "prguard_database"
 REDACTOR_KEY: Final = "prguard_redactor"
 CONTAINER_SLOT_KEY: Final = "prguard_container_slot"
+DISPATCHER_TASK_KEY: Final = "prguard_dispatcher_task"
+HEARTBEAT_TASK_KEY: Final = "prguard_heartbeat_task"
+
+QUEUE_KEY: Final = "redis"
+"""ARQ's own key. It fills this before calling `on_startup`, which is what lets the
+dispatcher be handed a queue client the worker already owns instead of opening a second one."""
+
+WORKER_NAME: Final = "prguard-worker"
+"""The name this process reports under. One row per name, so a second worker would need a
+second name before its heartbeat meant anything."""
+
+HEARTBEAT_INTERVAL_SECONDS: Final = 15.0
+"""How often liveness is written.
+
+Sets how stale the signal can be before anyone notices the worker has stopped. Short enough
+that a missed minute is obvious, long enough that it is one small write per quarter minute."""
 
 MAX_CONCURRENT_JOBS: Final = 1
 """One job at a time, globally.
@@ -104,6 +123,58 @@ def container_slot_of(ctx: WorkerCtx) -> asyncio.Semaphore:
     return slot
 
 
+def queue_of(ctx: WorkerCtx) -> JobQueue:
+    """The queue client ARQ opened for this process."""
+    queue = ctx.get(QUEUE_KEY)
+    if queue is None:
+        raise ConfigurationError("the worker context carries no queue client")
+    return cast(JobQueue, queue)
+
+
+async def run_heartbeat(
+    database: Database, dispatcher: "asyncio.Task[None]", interval: float
+) -> None:
+    """Write this worker's liveness row until cancelled.
+
+    Reports whether the dispatcher is still running alongside the timestamp, because "the
+    worker is up" and "committed work is still reaching the queue" are different claims and
+    only the second one matters to a job waiting in the outbox.
+
+    Like the dispatcher, this loop does not end on an error. A database it cannot write to is
+    exactly the moment its own silence would be most misleading, and the next pass may well
+    succeed.
+    """
+    while True:
+        try:
+            async with database.transaction() as session:
+                await repo.record_heartbeat(
+                    session, worker_name=WORKER_NAME, dispatcher_alive=not dispatcher.done()
+                )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.exception("heartbeat failed")
+        await asyncio.sleep(interval)
+
+
+async def _stop(task: "asyncio.Task[None] | None", what: str) -> None:
+    """Cancel a background task and wait for it to actually finish.
+
+    Waiting matters: a cancelled task that is still inside a transaction when the pool is
+    disposed raises on a connection that has been taken away from it, which turns an orderly
+    shutdown into a stack trace.
+    """
+    if task is None:
+        return
+    task.cancel()
+    try:
+        await task
+    except asyncio.CancelledError:
+        pass
+    except Exception:
+        logger.exception("%s failed on the way out", what)
+
+
 async def startup(ctx: WorkerCtx) -> None:
     """Open what the whole process shares, once.
 
@@ -118,6 +189,18 @@ async def startup(ctx: WorkerCtx) -> None:
     )
     ctx[DATABASE_KEY] = Database.create(settings, application_name=APPLICATION_NAME)
     ctx[CONTAINER_SLOT_KEY] = asyncio.Semaphore(MAX_CONCURRENT_CONTAINERS)
+
+    # The dispatcher lives inside this process rather than in a container of its own: one
+    # worker is all a 1 GB host affords, and a second service for a one-second poll would cost
+    # more memory than the work it does.
+    dispatcher = asyncio.create_task(
+        run_dispatcher(database_of(ctx), queue_of(ctx), settings), name="prguard-dispatcher"
+    )
+    ctx[DISPATCHER_TASK_KEY] = dispatcher
+    ctx[HEARTBEAT_TASK_KEY] = asyncio.create_task(
+        run_heartbeat(database_of(ctx), dispatcher, HEARTBEAT_INTERVAL_SECONDS),
+        name="prguard-heartbeat",
+    )
 
     logger.info(
         "worker started",
@@ -135,6 +218,10 @@ async def shutdown(ctx: WorkerCtx) -> None:
     ARQ has already waited `job_completion_wait` for the running job by the time this is
     called, so disposing the pool here cannot pull the connection out from under it.
     """
+    # Background tasks first, engine last. Both of them hold sessions from this pool.
+    await _stop(ctx.get(HEARTBEAT_TASK_KEY), "the heartbeat")
+    await _stop(ctx.get(DISPATCHER_TASK_KEY), "the dispatcher")
+
     database = ctx.get(DATABASE_KEY)
     if isinstance(database, Database):
         await database.dispose()

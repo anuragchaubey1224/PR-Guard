@@ -351,6 +351,31 @@ class AuditEvent(Base):
     )
 
 
+class WorkerHeartbeat(Base):
+    """When a worker process last reported, and whether its dispatcher was still running.
+
+    In PostgreSQL rather than Redis on purpose. Readiness on the API verifies PostgreSQL
+    only, and a liveness signal kept in Redis could not be read during the outage it most
+    needs to be read in -- the one where the dispatcher has stopped draining the outbox.
+
+    One row per worker name, rewritten in place. The history of a heartbeat is noise; the only
+    question anyone asks of it is how long ago the last one was.
+    """
+
+    __tablename__ = "worker_heartbeats"
+
+    id: Mapped[UUID] = _primary_key()
+    worker_name: Mapped[str] = mapped_column(String(64), nullable=False)
+    last_seen_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, server_default=func.now()
+    )
+    # False while the task is being restarted or has died, which is the condition that stops
+    # committed work from ever reaching the queue.
+    dispatcher_alive: Mapped[bool] = mapped_column(Boolean, nullable=False, default=True)
+
+    __table_args__ = (UniqueConstraint("worker_name"),)
+
+
 class PRReport(Base):
     """The published comment and its publication state.
 

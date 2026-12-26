@@ -24,6 +24,7 @@ import pytest
 import pytest_asyncio
 from alembic import command
 from alembic.config import Config
+from alembic.script import ScriptDirectory
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 from sqlalchemy import text
@@ -73,6 +74,20 @@ def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
     for item in items:
         if integration_root in pathlib.Path(str(item.path)).parents:
             item.add_marker(pytest.mark.integration)
+
+
+@pytest.fixture(scope="session")
+def expected_head() -> str:
+    """The newest revision in `alembic/versions`, as Alembic resolves it.
+
+    Computed rather than written down. A test that pinned the literal would have to be edited
+    by every migration, and editing it is exactly how "the database is at head" quietly turns
+    into "the database is at the revision someone last typed here".
+    """
+    script = ScriptDirectory.from_config(alembic_config(DEFAULT_DATABASE_URL))
+    head = script.get_current_head()
+    assert head is not None, "alembic/versions contains no revisions"
+    return head
 
 
 @pytest.fixture(scope="session")

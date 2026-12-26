@@ -7,6 +7,7 @@ would still pass after someone changed the setting and not the wiring.
 """
 
 import asyncio
+import contextlib
 import logging
 from collections.abc import Iterator
 from typing import Any
@@ -17,18 +18,25 @@ import app.worker.arq_worker as worker_module
 from app.core.config import Settings
 from app.core.exceptions import ConfigurationError
 from app.core.redaction import Redactor
+from app.db import repositories
 from app.db.session import Database
 from app.worker.arq_worker import (
     CONTAINER_SLOT_KEY,
     DATABASE_KEY,
+    DISPATCHER_TASK_KEY,
+    HEARTBEAT_TASK_KEY,
     MAX_CONCURRENT_CONTAINERS,
     MAX_CONCURRENT_JOBS,
+    QUEUE_KEY,
     REDACTOR_KEY,
     SETTINGS_KEY,
+    WORKER_NAME,
     WorkerCtx,
     container_slot_of,
     database_of,
+    queue_of,
     redactor_of,
+    run_heartbeat,
     settings_of,
     shutdown,
     startup,
@@ -53,8 +61,17 @@ def settings(**overrides: Any) -> Settings:
     return Settings(_env_file=None, **overrides)
 
 
+class FakeQueue:
+    """Stands in for the client ARQ puts in the context before calling startup."""
+
+    async def enqueue_job(
+        self, function: str, *args: object, _job_id: str | None = None
+    ) -> object | None:
+        return None
+
+
 async def started(config: Settings | None = None) -> WorkerCtx:
-    ctx: WorkerCtx = {SETTINGS_KEY: config or settings()}
+    ctx: WorkerCtx = {SETTINGS_KEY: config or settings(), QUEUE_KEY: FakeQueue()}
     await startup(ctx)
     return ctx
 
@@ -204,3 +221,106 @@ class TestTheEntryPoint:
         # No module-level settings class, for the same reason there is no module-level app:
         # importing must read no configuration and open no connection.
         assert not hasattr(worker_module, "WorkerSettings")
+
+
+class TestBackgroundTasks:
+    async def test_startup_starts_the_dispatcher_and_the_heartbeat(self) -> None:
+        # The dispatcher runs inside this process rather than a container of its own: one
+        # worker is all a 1 GB host affords.
+        ctx = await started()
+        try:
+            dispatcher = ctx[DISPATCHER_TASK_KEY]
+            heartbeat = ctx[HEARTBEAT_TASK_KEY]
+            assert not dispatcher.done()
+            assert not heartbeat.done()
+        finally:
+            await shutdown(ctx)
+
+    async def test_shutdown_stops_them_both(self) -> None:
+        ctx = await started()
+
+        await shutdown(ctx)
+
+        assert ctx[DISPATCHER_TASK_KEY].done()
+        assert ctx[HEARTBEAT_TASK_KEY].done()
+
+    async def test_shutdown_waits_rather_than_only_cancelling(self) -> None:
+        """A cancelled task still inside a transaction would meet a disposed pool.
+
+        `cancel()` only requests; without the await, the engine goes away while the task is
+        still unwinding and an orderly shutdown ends in a stack trace.
+        """
+        ctx = await started()
+        tasks = [ctx[DISPATCHER_TASK_KEY], ctx[HEARTBEAT_TASK_KEY]]
+
+        await shutdown(ctx)
+
+        assert all(task.done() for task in tasks)
+        assert database_of(ctx).engine.pool is not None
+
+    async def test_a_missing_queue_client_is_a_wiring_fault(self) -> None:
+        with pytest.raises(ConfigurationError):
+            queue_of({})
+
+
+class TestTheHeartbeat:
+    async def _beat_once(
+        self, monkeypatch: pytest.MonkeyPatch, *, dispatcher_done: bool, failing: bool = False
+    ) -> list[dict[str, Any]]:
+        written: list[dict[str, Any]] = []
+
+        async def record(_session: object, **kwargs: Any) -> None:
+            written.append(kwargs)
+            if failing:
+                raise OSError("the database went away")
+
+        monkeypatch.setattr(repositories, "record_heartbeat", record)
+
+        async def forever() -> None:
+            await asyncio.sleep(3600)
+
+        dispatcher: asyncio.Task[None] = asyncio.create_task(forever())
+        if dispatcher_done:
+            dispatcher.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await dispatcher
+
+        # Built directly rather than through `startup`, which starts a heartbeat of its own:
+        # its writes would arrive first and this test would be reading the wrong one.
+        database = Database.create(settings(), application_name="heartbeat-test")
+        try:
+            beat = asyncio.create_task(run_heartbeat(database, dispatcher, 0.001))
+            await asyncio.sleep(0.05)
+            beat.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await beat
+        finally:
+            if not dispatcher.done():
+                dispatcher.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await dispatcher
+            await database.dispose()
+        return written
+
+    async def test_it_reports_this_worker_as_alive(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        written = await self._beat_once(monkeypatch, dispatcher_done=False)
+
+        assert written
+        assert written[0] == {"worker_name": WORKER_NAME, "dispatcher_alive": True}
+
+    async def test_a_dead_dispatcher_is_reported_as_such(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # "The worker is up" and "committed work is still reaching the queue" are different
+        # claims, and only the second matters to a job waiting in the outbox.
+        written = await self._beat_once(monkeypatch, dispatcher_done=True)
+
+        assert written[0]["dispatcher_alive"] is False
+
+    async def test_a_failed_write_does_not_end_the_loop(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # A database it cannot write to is exactly when its silence would mislead most.
+        written = await self._beat_once(monkeypatch, dispatcher_done=False, failing=True)
+
+        assert len(written) > 1
