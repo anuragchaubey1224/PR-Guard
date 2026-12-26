@@ -38,9 +38,11 @@ type:
 test:
 	$(UV) run pytest
 
-# Waits for both healthchecks, so the next command can assume the services are usable.
+# Waits for both healthchecks, so the next command can assume the services are usable. The
+# timeout matters in CI: without it a service that never reports healthy is waited on until
+# the job's own timeout, turning a two-minute failure into a fifteen-minute one.
 services-up:
-	$(COMPOSE) up -d --wait
+	$(COMPOSE) up -d --wait --wait-timeout 120
 
 services-down:
 	$(COMPOSE) down -v --remove-orphans

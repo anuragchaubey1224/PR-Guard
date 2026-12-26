@@ -17,6 +17,7 @@ import asyncio
 import os
 import pathlib
 from collections.abc import AsyncIterator
+from typing import NoReturn
 from uuid import uuid4
 
 import pytest
@@ -38,6 +39,21 @@ DEFAULT_REDIS_URL = "redis://127.0.0.1:56379/0"
 """Defaults match docker-compose.test.yml, including its deliberately non-default ports."""
 
 SERVICES_MISSING = "backing services are not reachable at {url}; start them with `make services-up`"
+
+REQUIRE_SERVICES = os.environ.get("PRGUARD_TEST_REQUIRE_SERVICES") == "1"
+"""Turn a missing service from a skip into a failure.
+
+Set in CI. A skip is right on a laptop, where not everyone keeps the services running, but
+in CI it would mean the tier reports green while running nothing at all -- which is worse
+than having no integration job, because it looks like coverage.
+"""
+
+
+def _services_unavailable(url: str, detail: str = "") -> NoReturn:
+    message = SERVICES_MISSING.format(url=url) + detail
+    if REQUIRE_SERVICES:
+        pytest.fail(message, pytrace=False)
+    pytest.skip(message, allow_module_level=True)
 
 
 def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
@@ -98,8 +114,8 @@ async def postgres_available(database_url: str) -> None:
     try:
         async with probe.connect():
             pass
-    except (OSError, DBAPIError):
-        pytest.skip(SERVICES_MISSING.format(url=database_url), allow_module_level=True)
+    except (OSError, DBAPIError) as error:
+        _services_unavailable(database_url, f" ({type(error).__name__})")
     finally:
         await probe.dispose()
 
@@ -182,7 +198,7 @@ async def redis_client(redis_url: str) -> AsyncIterator[Redis]:
     # builtin here would let a refused connection surface as an error in every test.
     except (OSError, RedisError) as error:
         await client.aclose()
-        pytest.skip(f"{SERVICES_MISSING.format(url=redis_url)} ({error})")
+        _services_unavailable(redis_url, f" ({error})")
 
     await client.flushdb()
     try:

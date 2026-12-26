@@ -54,6 +54,53 @@ jobs:
         run: make type
 
       - name: Unit tests
-        # The fast tier only. The integration and docker tiers need PostgreSQL, Redis and a
-        # Docker Engine, and get their own job in Phase 1 where those services first exist.
+        # The fast tier only; the integration tier runs in the job below, and the docker
+        # tier arrives with the sandbox in Phase 5.
         run: make test
+
+  integration:
+    name: integration tests
+    runs-on: ubuntu-latest
+    # Only worth a second runner once the tree lints, type-checks and passes the fast tier:
+    # an integration failure would be noise on top of a broken build, and the Actions
+    # allowance is a budget.
+    needs: check
+    timeout-minutes: 15
+
+    env:
+      # Without this a service that failed to start would make the fixtures skip, and the
+      # job would report green having run nothing. Here a missing service is a failure.
+      PRGUARD_TEST_REQUIRE_SERVICES: "1"
+
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install locked dependencies
+        run: uv sync
+
+      - name: Start PostgreSQL and Redis
+        # The project's own compose file rather than this workflow's `services:` block. The
+        # server settings are part of what the tests assert -- the 20-connection ceiling,
+        # Redis at 48 MB with persistence off -- and a second copy of them in YAML would
+        # drift from the one developers run. `--wait` blocks on both healthchecks.
+        run: make services-up
+
+      - name: Integration tests
+        run: make test-integration
+
+      - name: Service logs
+        # Only on failure, and only then: a container that refused to start explains itself
+        # here rather than in a pytest traceback.
+        if: failure()
+        run: docker compose -f docker-compose.test.yml logs --no-color
+
+      - name: Stop the services
+        if: always()
+        run: make services-down
