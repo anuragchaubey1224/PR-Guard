@@ -18,7 +18,8 @@ Each port has exactly one real implementation and one fake used by tests:
 
 import dataclasses
 from contextlib import AbstractAsyncContextManager
-from typing import Protocol
+from datetime import datetime
+from typing import Protocol, runtime_checkable
 
 
 class JobQueue(Protocol):
@@ -154,4 +155,101 @@ class DependencyMaterializer(Protocol):
         self, *, export_root: str, job_id: str
     ) -> AbstractAsyncContextManager[MaterializedDependencies]:
         """Validate, download and install, or refuse with the reason and the package."""
+        ...
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class TokenUsage:
+    """What one model call consumed.
+
+    Tokens, never money. Prices change and a stored cost would quietly become wrong; the
+    numbers that do not change are the counts.
+    """
+
+    input_tokens: int = 0
+    output_tokens: int = 0
+    cache_read_tokens: int = 0
+    cache_write_tokens: int = 0
+
+    @property
+    def total(self) -> int:
+        """Everything the call consumed, cached reads included.
+
+        Cached input is cheaper, not free, and a budget that ignored it would let a long
+        cached prefix run unbounded.
+        """
+        return (
+            self.input_tokens
+            + self.output_tokens
+            + self.cache_read_tokens
+            + self.cache_write_tokens
+        )
+
+    def __add__(self, other: "TokenUsage") -> "TokenUsage":
+        return TokenUsage(
+            input_tokens=self.input_tokens + other.input_tokens,
+            output_tokens=self.output_tokens + other.output_tokens,
+            cache_read_tokens=self.cache_read_tokens + other.cache_read_tokens,
+            cache_write_tokens=self.cache_write_tokens + other.cache_write_tokens,
+        )
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Completion:
+    """One model reply, with the accounting that came back with it."""
+
+    text: str
+    usage: TokenUsage
+    stop_reason: str
+    model: str
+    request_id: str | None = None
+
+    @property
+    def was_truncated(self) -> bool:
+        """The reply hit the output ceiling, so it ends mid-thought.
+
+        Worth asking about separately: a truncated reply often parses as valid prose and
+        fails only when something tries to use it.
+        """
+        return self.stop_reason == "max_tokens"
+
+
+@runtime_checkable
+class LLMGateway(Protocol):
+    """All model traffic.
+
+    One method, because every role asks the same thing of a model: here is a system prompt
+    and a user message, give me text back. What distinguishes the roles is the prompt and
+    the schema, not the transport.
+    """
+
+    async def complete(
+        self,
+        *,
+        role: str,
+        system: str,
+        user: str,
+        max_output_tokens: int,
+        schema: dict[str, object] | None = None,
+    ) -> Completion:
+        """Send one request and return its reply, or raise.
+
+        Raises `InfrastructureError` for anything retryable, `ConfigurationError` for a
+        credential or request the provider rejected outright, and `BudgetExhaustedError`
+        when the call would exceed a ceiling.
+        """
+        ...
+
+
+class UsageLedger(Protocol):
+    """A spend ceiling that outlives one job, and one worker process.
+
+    A port rather than a direct query, because the agent layer must not reach the database:
+    an agent that can run SQL can read rows nobody meant to show it. The ceiling itself has
+    to be durable -- an in-memory counter resets whenever the worker does, which is exactly
+    when a crash loop would otherwise burn a month's spend in an afternoon.
+    """
+
+    async def check(self, session: object, now: datetime) -> None:
+        """Raise `BudgetExhaustedError` if today's ceiling is already reached."""
         ...

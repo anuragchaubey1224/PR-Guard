@@ -11,6 +11,8 @@ it cleans up after itself.
 
 import asyncio
 import uuid
+from datetime import UTC, datetime, timedelta
+from uuid import UUID
 
 import pytest
 from sqlalchemy import func, select, text
@@ -18,11 +20,16 @@ from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
 
-from app.core.enums import JobState, OutboxState, SkipReason
-from app.core.exceptions import FailureClass, IllegalStateTransitionError
+from app.core.enums import AgentRole, JobState, OutboxState, SkipReason
+from app.core.exceptions import (
+    BudgetExhaustedError,
+    FailureClass,
+    IllegalStateTransitionError,
+    PolicyRejectionError,
+)
 from app.core.redaction import Redactor
 from app.db import repositories as repo
-from app.db.models import AuditEvent, OutboxEvent, PRJob
+from app.db.models import AgentRun, AuditEvent, OutboxEvent, PRJob
 
 SHA = "a" * 40
 BASE_SHA = "b" * 40
@@ -453,3 +460,109 @@ class TestOutboxConcurrency:
             # This test commits, so it clears up rather than relying on a rollback.
             async with factory() as session, session.begin():
                 await session.execute(text("TRUNCATE pr_jobs CASCADE"))
+
+
+class TestTheDailyTokenLedger:
+    """A ceiling that has to survive a worker restart, so it is read from the rows.
+
+    Against real Postgres, because the whole claim is that the figure is durable -- an
+    in-memory counter would pass any test that did not restart something, and restarting a
+    stub proves nothing.
+    """
+
+    @staticmethod
+    async def _a_call(
+        session: AsyncSession, job_id: UUID, *, prompt: int, completion: int, at: datetime
+    ) -> None:
+        session.add(
+            AgentRun(
+                job_id=job_id,
+                role=AgentRole.ANALYZER,
+                provider="anthropic",
+                model="claude-opus-5-6",
+                prompt_tokens=prompt,
+                completion_tokens=completion,
+                succeeded=True,
+                created_at=at,
+            )
+        )
+        await session.flush()
+
+    async def test_an_empty_day_has_spent_nothing(self, db_session: AsyncSession) -> None:
+        ledger = repo.DailyLedger(limit=1000)
+
+        assert await ledger.spent_today(db_session, datetime.now(UTC)) == 0
+
+    async def test_it_sums_both_directions(self, db_session: AsyncSession) -> None:
+        # Input and output both cost money, and a ledger that counted one would be wrong by
+        # whichever is larger.
+        created = await repo.create_job_with_outbox(db_session, a_job("d-ledger-1"))
+        now = datetime.now(UTC)
+        await self._a_call(db_session, created.job.id, prompt=100, completion=40, at=now)
+        await self._a_call(db_session, created.job.id, prompt=7, completion=3, at=now)
+
+        assert await repo.DailyLedger(limit=1000).spent_today(db_session, now) == 150
+
+    async def test_yesterdays_spend_does_not_count(self, db_session: AsyncSession) -> None:
+        created = await repo.create_job_with_outbox(db_session, a_job("d-ledger-2"))
+        now = datetime.now(UTC).replace(hour=12)
+        await self._a_call(
+            db_session, created.job.id, prompt=9999, completion=9999, at=now - timedelta(days=1)
+        )
+
+        assert await repo.DailyLedger(limit=100).spent_today(db_session, now) == 0
+
+    async def test_the_boundary_is_midnight_utc(self, db_session: AsyncSession) -> None:
+        """Not a local midnight.
+
+        A boundary that moves with a host's timezone is a boundary nobody can reason about,
+        and this one decides whether work stops.
+        """
+        created = await repo.create_job_with_outbox(db_session, a_job("d-ledger-3"))
+        noon = datetime.now(UTC).replace(hour=12, minute=0, second=0, microsecond=0)
+        just_after_midnight = noon.replace(hour=0, minute=1)
+        just_before = just_after_midnight - timedelta(minutes=2)
+
+        await self._a_call(
+            db_session, created.job.id, prompt=10, completion=0, at=just_after_midnight
+        )
+        await self._a_call(db_session, created.job.id, prompt=500, completion=0, at=just_before)
+
+        assert await repo.DailyLedger(limit=1000).spent_today(db_session, noon) == 10
+
+    async def test_a_ceiling_not_yet_reached_permits_the_call(
+        self, db_session: AsyncSession
+    ) -> None:
+        created = await repo.create_job_with_outbox(db_session, a_job("d-ledger-4"))
+        now = datetime.now(UTC)
+        await self._a_call(db_session, created.job.id, prompt=50, completion=0, at=now)
+
+        await repo.DailyLedger(limit=100).check(db_session, now)
+
+    async def test_reaching_the_ceiling_stops_the_next_call(self, db_session: AsyncSession) -> None:
+        created = await repo.create_job_with_outbox(db_session, a_job("d-ledger-5"))
+        now = datetime.now(UTC)
+        await self._a_call(db_session, created.job.id, prompt=60, completion=40, at=now)
+
+        with pytest.raises(BudgetExhaustedError) as caught:
+            await repo.DailyLedger(limit=100).check(db_session, now)
+
+        assert caught.value.context["spent_today"] == 100
+        assert caught.value.context["limit"] == 100
+
+    async def test_the_breach_is_terminal(self, db_session: AsyncSession) -> None:
+        # A spent daily budget is not retried: tomorrow is not a retry interval.
+        assert issubclass(BudgetExhaustedError, PolicyRejectionError)
+
+    async def test_it_counts_every_job_not_just_this_one(self, db_session: AsyncSession) -> None:
+        """The point of a daily ceiling.
+
+        A per-job limit cannot stop a hundred jobs each spending their allowance, which is
+        precisely the shape of a repository whose CI is failing on every push.
+        """
+        now = datetime.now(UTC)
+        for index in range(3):
+            created = await repo.create_job_with_outbox(db_session, a_job(f"d-ledger-many-{index}"))
+            await self._a_call(db_session, created.job.id, prompt=40, completion=0, at=now)
+
+        assert await repo.DailyLedger(limit=1000).spent_today(db_session, now) == 120

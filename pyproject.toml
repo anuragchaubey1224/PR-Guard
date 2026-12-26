@@ -30,6 +30,11 @@ dependencies = [
     "docker>=7.1",
     "langgraph>=1.3",
     "langchain-core>=1.0",
+    # The provider SDK, used by the one adapter behind `LLMGateway`. Written against the
+    # official client rather than raw HTTP: the request shape, the transport retry policy
+    # and the typed error classes are the SDK's job, and reimplementing all three over
+    # `httpx` would mean maintaining a second, worse copy of each.
+    "anthropic>=2.25",
 ]
 
 # PEP 735 group rather than an extra: these are never shipped in the runtime

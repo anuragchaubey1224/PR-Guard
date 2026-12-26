@@ -25,7 +25,7 @@ return fresh state re-reads it with `populate_existing=True`.
 
 import dataclasses
 from collections.abc import Mapping, Sequence
-from datetime import datetime, timedelta
+from datetime import UTC, datetime, timedelta
 from typing import Final
 from uuid import UUID
 
@@ -40,9 +40,20 @@ from app.core.enums import (
     OutboxState,
     SkipReason,
 )
-from app.core.exceptions import FailureClass, IllegalStateTransitionError
+from app.core.exceptions import (
+    BudgetExhaustedError,
+    FailureClass,
+    IllegalStateTransitionError,
+)
 from app.core.redaction import Redactor
-from app.db.models import AuditEvent, OutboxEvent, PRJob, SandboxRun, WorkerHeartbeat
+from app.db.models import (
+    AgentRun,
+    AuditEvent,
+    OutboxEvent,
+    PRJob,
+    SandboxRun,
+    WorkerHeartbeat,
+)
 
 OUTBOX_BACKOFF_BASE_SECONDS: Final = 1.0
 """First retry delay. The cap is configurable; this is the shape of the curve."""
@@ -575,3 +586,42 @@ async def delete_expired_jobs(session: AsyncSession, *, older_than_days: int, li
         .execution_options(synchronize_session=False)
     )
     return len(result.all())
+
+
+class DailyLedger:
+    """A token ceiling that spans jobs, and therefore spans worker restarts.
+
+    Kept in the database rather than in memory or Redis. In memory it resets whenever the
+    worker does, which is exactly when a crash loop would otherwise burn a month's spend in
+    an afternoon; in Redis it resets on a restart too, because section 4 disables persistence
+    there so the control plane fits in a gigabyte. Postgres is the durable record, so this is
+    the one place a daily figure can honestly live.
+
+    Reads go through the caller's session, so a breach and the job state it belongs to commit
+    or roll back together.
+    """
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+
+    async def spent_today(self, session: AsyncSession, now: datetime) -> int:
+        """Tokens recorded for calls made since midnight UTC.
+
+        UTC, not a local day: a boundary that moves with a host's timezone is a boundary
+        nobody can reason about, and this one decides whether work stops.
+        """
+        start = now.astimezone(UTC).replace(hour=0, minute=0, second=0, microsecond=0)
+        total = await session.scalar(
+            select(
+                func.coalesce(func.sum(AgentRun.prompt_tokens + AgentRun.completion_tokens), 0)
+            ).where(AgentRun.created_at >= start)
+        )
+        return int(total or 0)
+
+    async def check(self, session: AsyncSession, now: datetime) -> None:
+        spent = await self.spent_today(session, now)
+        if spent >= self._limit:
+            raise BudgetExhaustedError(
+                "the daily token budget is spent",
+                context={"spent_today": spent, "limit": self._limit},
+            )

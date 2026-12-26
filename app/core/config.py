@@ -22,7 +22,7 @@ import re
 from enum import StrEnum, unique
 from functools import lru_cache
 from pathlib import PurePosixPath
-from typing import Annotated, Self
+from typing import Annotated, Literal, Self
 
 from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
@@ -100,6 +100,13 @@ class Settings(BaseSettings):
     llm_model: str | None = None
     llm_api_key: SecretStr | None = None
     llm_call_timeout_seconds: PositiveFloat = 60.0
+    # Attempts in total, not retries after the first. Spent by the provider SDK's own backoff
+    # rather than by a loop here: two retry layers multiply, and the product can outlive the
+    # job's whole deadline.
+    llm_max_attempts: PositiveInt = 3
+    # The provider's own default for this model, set explicitly because it differs from the
+    # previous generation's and because a silent default is not a decision.
+    llm_effort: Literal["low", "medium", "high", "xhigh", "max"] = "medium"
     llm_max_calls_per_job: PositiveInt = 12
     llm_max_input_tokens_per_job: PositiveInt = 120_000
     llm_max_output_tokens_per_job: PositiveInt = 20_000
