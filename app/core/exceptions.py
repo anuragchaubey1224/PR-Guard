@@ -227,6 +227,17 @@ class PullRequestTooLargeError(PolicyRejectionError):
     """
 
 
+class RevisionUnavailableError(PolicyRejectionError):
+    """The commit to review is no longer on the remote, usually after a force-push.
+
+    Placed with the policy rejections rather than the infrastructure failures after some
+    thought. Nothing is broken and nothing is misconfigured, so it is neither fatal nor
+    retryable: a commit that is gone stays gone, and classing it as infrastructure would
+    spend every retry proving that. What this class means operationally -- terminal, honestly
+    reported, no work spent -- is exactly right, even though no configured limit refused it.
+    """
+
+
 class UnsupportedEcosystemError(PolicyRejectionError):
     """The repository is not a Python/pytest project as scoped for this version."""
 

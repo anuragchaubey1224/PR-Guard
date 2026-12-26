@@ -17,6 +17,7 @@ Each port has exactly one real implementation and one fake used by tests:
 """
 
 import dataclasses
+from contextlib import AbstractAsyncContextManager
 from typing import Protocol
 
 
@@ -93,4 +94,35 @@ class GitHubGateway(Protocol):
 
     async def get_diff(self, repository: str, number: int) -> str:
         """The unified diff, refused rather than truncated once it exceeds the byte cap."""
+        ...
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class Checkout:
+    """A clean export of one commit, and what it cost.
+
+    `export_path` holds the working tree and nothing else: no `.git`, so no remote URL, no
+    credential, no hooks and no submodule configuration can travel with it. It is the only
+    path that is ever mounted into a sandbox.
+    """
+
+    export_path: str
+    commit_sha: str
+    file_count: int
+    total_bytes: int
+
+
+class SourceFetcher(Protocol):
+    """Somewhere to get the source of one commit, for as long as it is needed.
+
+    Deliberately not `async def fetch(...) -> Checkout`. A checkout is a directory on a host
+    with a finite disk, and a plain return value leaves its removal to whoever remembers. An
+    async context manager puts the cleanup in the type, so the only way to obtain a checkout
+    is inside a block that disposes of it.
+    """
+
+    def checkout(
+        self, *, repository: str, sha: str, job_id: str
+    ) -> AbstractAsyncContextManager[Checkout]:
+        """Fetch `sha` and yield a clean export of it, removed when the block ends."""
         ...
