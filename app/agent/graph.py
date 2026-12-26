@@ -22,6 +22,7 @@ from langgraph.graph import END, START, StateGraph
 from app.agent import nodes
 from app.agent.state import GraphState
 from app.core.exceptions import InfrastructureError, PolicyRejectionError
+from app.core.metrics import Metric, count
 
 logger = logging.getLogger(__name__)
 
@@ -197,6 +198,7 @@ def _wrap(
             if current.past_deadline(tick()) and step is not Step.PUBLISH:
                 # Checked at the boundary, not only in the routers: a node that took the
                 # whole budget must not be followed by another one.
+                count(Metric.JOB_DEADLINE_EXCEEDED, before=str(step))
                 return _updates(state, current.with_(terminal_reason=DEADLINE_REASON))
             try:
                 return _updates(state, await node(current, deps))

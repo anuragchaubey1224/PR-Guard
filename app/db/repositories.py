@@ -825,3 +825,104 @@ async def record_publication(
 
 def _bounded(text: str, limit: int) -> str:
     return text[:limit]
+
+
+# ------------------------------------------------------------------ gauges ---
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class QueueGauges:
+    """How much work is waiting, and how long the oldest piece has waited.
+
+    Depth alone says nothing: twenty queued jobs that arrived a second ago is a busy minute,
+    and one queued job that arrived an hour ago is an outage. Age is the number that
+    distinguishes them, which is why both are read in the same pass.
+    """
+
+    undispatched_events: int
+    oldest_event_age_seconds: float
+    queued_jobs: int
+    oldest_queued_age_seconds: float
+    running_jobs: int
+    jobs_past_deadline: int
+
+
+async def read_queue_gauges(session: AsyncSession) -> QueueGauges:
+    """One pass over both queues: the outbox and the job table.
+
+    Gauges rather than counters, so they are read on demand rather than emitted: "how deep is
+    the queue" is a property of the database at this instant, and a counter in a worker that
+    has just restarted would answer it with zero.
+
+    One statement rather than six. Six would be six round trips on a connection from a pool
+    of five, every time a readiness probe fired.
+    """
+    now = func.now()
+    # Expressed as scalar subqueries, because the two tables have no join that means
+    # anything: they are counted independently and reported together.
+    pending_events = (
+        select(func.count())
+        .select_from(OutboxEvent)
+        .where(OutboxEvent.state == OutboxState.PENDING)
+        .scalar_subquery()
+    )
+    oldest_event = (
+        select(func.min(OutboxEvent.created_at))
+        .where(OutboxEvent.state == OutboxState.PENDING)
+        .scalar_subquery()
+    )
+    queued = (
+        select(func.count())
+        .select_from(PRJob)
+        .where(PRJob.state == JobState.QUEUED)
+        .scalar_subquery()
+    )
+    oldest_queued = (
+        select(func.min(PRJob.created_at)).where(PRJob.state == JobState.QUEUED).scalar_subquery()
+    )
+    running = (
+        select(func.count())
+        .select_from(PRJob)
+        .where(PRJob.state == JobState.RUNNING)
+        .scalar_subquery()
+    )
+    # A job past its deadline that is still running is the signal that something is stuck:
+    # the worker that owns it should have published a partial report and stopped.
+    overdue = (
+        select(func.count())
+        .select_from(PRJob)
+        .where(PRJob.state == JobState.RUNNING, PRJob.deadline_at < now)
+        .scalar_subquery()
+    )
+
+    statement = select(
+        pending_events.label("undispatched_events"),
+        oldest_event.label("oldest_event"),
+        queued.label("queued_jobs"),
+        oldest_queued.label("oldest_queued"),
+        running.label("running_jobs"),
+        overdue.label("jobs_past_deadline"),
+        now.label("server_now"),
+    )
+    row = (await session.execute(statement)).one()
+
+    return QueueGauges(
+        undispatched_events=int(row.undispatched_events),
+        oldest_event_age_seconds=_age(row.oldest_event, row.server_now),
+        queued_jobs=int(row.queued_jobs),
+        oldest_queued_age_seconds=_age(row.oldest_queued, row.server_now),
+        running_jobs=int(row.running_jobs),
+        jobs_past_deadline=int(row.jobs_past_deadline),
+    )
+
+
+def _age(created: datetime | None, server_now: datetime) -> float:
+    """Seconds between two instants the server reported, or zero when there is nothing.
+
+    Both clocks are the database's. Comparing a database timestamp against the worker's
+    `datetime.now()` is how a few seconds of clock drift becomes a queue that appears to
+    contain work from the future.
+    """
+    if created is None:
+        return 0.0
+    return max(0.0, (server_now - created).total_seconds())

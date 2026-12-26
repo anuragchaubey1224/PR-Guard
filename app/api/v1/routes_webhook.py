@@ -27,6 +27,7 @@ from app.api.skip_policy import skip_reason_for
 from app.core.enums import SkipReason
 from app.core.exceptions import MalformedPayloadError, PayloadTooLargeError
 from app.core.logging import log_context
+from app.core.metrics import Metric, count
 from app.core.redaction import Redactor
 from app.core.security import SIGNATURE_HEADER, verify_signature
 from app.db import repositories as repo
@@ -196,6 +197,15 @@ async def _persist(
             "superseded_count": len(superseded),
         },
     )
+    # A skip is an acceptance as far as the edge is concerned: the delivery was verified and
+    # answered. `WEBHOOK_REJECTED` counts the ones that never got that far -- a bad signature,
+    # an oversized body, an event this system does not handle -- which are counted where they
+    # are refused, in the exception handlers.
+    count(Metric.WEBHOOK_ACCEPTED, event=new_job.event, action=new_job.action)
+    if reason is None:
+        count(Metric.JOB_ENQUEUED, repository=new_job.repository_full_name)
+    if superseded:
+        count(Metric.JOB_SUPERSEDED, len(superseded), repository=new_job.repository_full_name)
     return DeliveryOutcome(
         status="skipped" if reason else "accepted",
         job_id=job_id,

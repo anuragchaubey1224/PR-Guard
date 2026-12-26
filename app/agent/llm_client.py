@@ -25,6 +25,7 @@ from app.core.exceptions import (
     LLMUnavailableError,
     PolicyRejectionError,
 )
+from app.core.metrics import Metric, Stopwatch, count, observe
 from app.core.ports import Completion, LLMGateway, TokenUsage
 
 logger = logging.getLogger(__name__)
@@ -120,11 +121,13 @@ class JobBudget:
         than a limit on one, and the whole point is that the spend does not happen.
         """
         if self.calls >= self.max_calls:
+            count(Metric.LLM_BUDGET_EXHAUSTED, kind="calls", role=str(role))
             raise BudgetExhaustedError(
                 "the per-job call budget is spent",
                 context={"role": str(role), "calls": self.calls, "limit": self.max_calls},
             )
         if self.usage.input_tokens + self.usage.cache_read_tokens >= self.max_input_tokens:
+            count(Metric.LLM_BUDGET_EXHAUSTED, kind="input_tokens", role=str(role))
             raise BudgetExhaustedError(
                 "the per-job input token budget is spent",
                 context={
@@ -243,6 +246,7 @@ class AnthropicClient:
         )
 
         _check_stop_reason(role, message)
+        observe(Metric.LLM_TOKENS, usage.total, unit="tokens", role=str(role))
         return Completion(
             text=_text_of(message),
             usage=usage,
@@ -253,6 +257,15 @@ class AnthropicClient:
 
     async def _send(self, role: str, request: dict[str, Any]) -> Any:
         """Make the call and translate every provider failure into one of ours."""
+        # Timed around the SDK call, which retries internally: what this measures is what the
+        # caller waited, not what one HTTP request took. That is the number a deadline is
+        # spent against.
+        with Stopwatch(Metric.LLM_LATENCY, role=str(role)):
+            return await self._send_once(role, request)
+
+    async def _send_once(self, role: str, request: dict[str, Any]) -> Any:
+        """The call itself. Split out so the timer wraps it without wrapping the handlers,
+        each of which already names the role in the error it raises."""
         try:
             return await self._client.messages.create(**request)
         except anthropic.RateLimitError as error:

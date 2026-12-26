@@ -13,6 +13,7 @@ from app.agent import prompts
 from app.agent.state import Analysis, Finding, GraphState, SuiteResult
 from app.core.enums import AgentRole
 from app.core.exceptions import UnsafePatchError
+from app.core.metrics import Metric, count
 from app.core.ports import LLMGateway
 
 logger = logging.getLogger(__name__)
@@ -215,6 +216,7 @@ async def patch_generator(state: GraphState, deps: Dependencies) -> GraphState:
     # decides whether a diff is well formed.
     diff = str(answer.get("diff", ""))
     if not diff.strip():
+        count(Metric.PATCH_REFUSED, reason="empty")
         return state.with_(candidate_diff=None, terminal_reason="the model proposed no change")
 
     try:
@@ -227,12 +229,14 @@ async def patch_generator(state: GraphState, deps: Dependencies) -> GraphState:
             "generated patch refused",
             extra={"reason": refusal.context.get("reason"), "attempt": state.patch_attempts},
         )
+        count(Metric.PATCH_REFUSED, reason=str(refusal.context.get("reason", "unknown")))
         return state.with_(
             candidate_diff=None,
             terminal_reason=str(refusal.context.get("reason", "the patch was not acceptable")),
         )
 
     logger.info("generated patch accepted", extra={"paths": list(changed)})
+    count(Metric.PATCH_PROPOSED, files=len(changed))
     return state.with_(candidate_diff=diff, terminal_reason="")
 
 

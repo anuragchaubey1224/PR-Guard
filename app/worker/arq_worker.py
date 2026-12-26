@@ -20,10 +20,12 @@ from typing import TYPE_CHECKING, Any, Final, cast
 
 from arq import run_worker
 from arq.connections import RedisSettings
+from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import Settings, get_settings
 from app.core.exceptions import ConfigurationError, DockerUnavailableError
 from app.core.logging import configure_logging
+from app.core.metrics import Metric, count, observe
 from app.core.ports import JobQueue
 from app.core.redaction import Redactor
 from app.db import repositories as repo
@@ -169,11 +171,37 @@ async def run_heartbeat(
                 await repo.record_heartbeat(
                     session, worker_name=WORKER_NAME, dispatcher_alive=not dispatcher.done()
                 )
+                # The queue gauges ride along with the heartbeat rather than being exposed on
+                # an endpoint. Depth and age are properties of the database at this instant,
+                # so they need a query either way -- and putting that query behind the
+                # readiness probe would have a liveness check cost six subqueries on a
+                # connection from a pool of five. This runs on an interval, in a process that
+                # already holds a session open for exactly this purpose.
+                await _emit_queue_gauges(session)
         except asyncio.CancelledError:
             raise
         except Exception:
             logger.exception("heartbeat failed")
         await asyncio.sleep(interval)
+
+
+async def _emit_queue_gauges(session: AsyncSession) -> None:
+    """Read both queues and write the numbers to the log.
+
+    Age matters more than depth, and is the one more easily left out. Twenty queued jobs that
+    arrived a second ago is a busy minute; one queued job that arrived an hour ago is an
+    outage, and depth alone reports them identically.
+    """
+    gauges = await repo.read_queue_gauges(session)
+    observe(Metric.QUEUE_UNDISPATCHED, gauges.undispatched_events, unit="events")
+    observe(Metric.QUEUE_OLDEST_EVENT_AGE, gauges.oldest_event_age_seconds)
+    observe(Metric.QUEUE_DEPTH, gauges.queued_jobs, unit="jobs")
+    observe(Metric.QUEUE_OLDEST_JOB_AGE, gauges.oldest_queued_age_seconds)
+    observe(Metric.JOBS_RUNNING, gauges.running_jobs, unit="jobs")
+    if gauges.jobs_past_deadline:
+        # Not a gauge worth graphing but an alert: a job past its deadline that is still
+        # marked running means the worker that owned it did not publish and did not stop.
+        count(Metric.JOBS_STUCK_PAST_DEADLINE, gauges.jobs_past_deadline)
 
 
 async def _stop(task: "asyncio.Task[None] | None", what: str) -> None:

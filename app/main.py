@@ -34,6 +34,7 @@ from app.core.exceptions import (
     PRGuardError,
 )
 from app.core.logging import configure_logging, log_context, request_id_var
+from app.core.metrics import Metric, count
 from app.db.session import Database
 
 logger = logging.getLogger(__name__)
@@ -95,6 +96,10 @@ def _refusal_handler(
             extra={**fields, "http_status": status_code, "error_code": code},
             exc_info=exc if level >= logging.ERROR else None,
         )
+        # Every refusal, not only the webhook's: a 413 on a health path and a bad signature
+        # are both requests this system turned away, and distinguishing them is what the
+        # `error_code` field is for.
+        count(Metric.WEBHOOK_REJECTED, error_code=code, http_status=status_code)
         return _problem(status_code, code)
 
     return handle

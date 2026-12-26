@@ -22,9 +22,9 @@ from collections.abc import Iterator, Mapping
 from datetime import UTC, datetime
 from typing import Any, Final
 
-import docker
 from docker.errors import APIError, DockerException, ImageNotFound, NotFound
 
+import docker
 from app.core.config import Settings
 from app.core.enums import SandboxPhase
 from app.core.exceptions import (
@@ -32,6 +32,7 @@ from app.core.exceptions import (
     DockerUnavailableError,
     SandboxExecutionError,
 )
+from app.core.metrics import Metric, count
 from app.core.redaction import Redactor
 
 logger = logging.getLogger(__name__)
@@ -169,6 +170,7 @@ class DockerRunner:
             try:
                 self._client = await asyncio.to_thread(docker.from_env)
             except DockerException as error:
+                count(Metric.DOCKER_UNAVAILABLE, at="connect")
                 raise DockerUnavailableError("the Docker daemon could not be reached") from error
         return self._client
 
@@ -438,6 +440,11 @@ class DockerRunner:
                         "phase": container.labels.get(PHASE_LABEL),
                     },
                 )
+                # Counted separately from a normal teardown. Every container this system
+                # starts is removed in a `finally`, so a forced removal means one escaped
+                # that -- a crashed worker, or a bug. The count is how that becomes visible
+                # rather than merely tidied up.
+                count(Metric.SANDBOX_FORCED_REMOVAL, phase=container.labels.get(PHASE_LABEL))
         return removed
 
     @staticmethod

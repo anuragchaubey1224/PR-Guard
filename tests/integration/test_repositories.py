@@ -15,7 +15,7 @@ from datetime import UTC, datetime, timedelta
 from uuid import UUID
 
 import pytest
-from sqlalchemy import func, select, text
+from sqlalchemy import func, select, text, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, async_sessionmaker
@@ -30,6 +30,7 @@ from app.core.exceptions import (
 from app.core.redaction import Redactor
 from app.db import repositories as repo
 from app.db.models import AgentRun, AuditEvent, OutboxEvent, PRJob
+from tests.conftest import PROJECT_ROOT
 
 SHA = "a" * 40
 BASE_SHA = "b" * 40
@@ -566,3 +567,126 @@ class TestTheDailyTokenLedger:
             await self._a_call(db_session, created.job.id, prompt=40, completion=0, at=now)
 
         assert await repo.DailyLedger(limit=1000).spent_today(db_session, now) == 120
+
+
+class TestTheQueueGauges:
+    """Depth and age, read from the database rather than counted in a worker.
+
+    A counter in a worker that has just restarted answers "how deep is the queue" with zero,
+    which is the one answer that is always wrong at the moment it matters most.
+    """
+
+    async def test_an_empty_queue_reports_zeroes_rather_than_nothing(
+        self, db_session: AsyncSession
+    ) -> None:
+        gauges = await repo.read_queue_gauges(db_session)
+
+        assert gauges.undispatched_events == 0
+        assert gauges.queued_jobs == 0
+        assert gauges.running_jobs == 0
+        # Zero, not None. A dashboard that has to special-case an absent age shows a gap
+        # where it should show a floor.
+        assert gauges.oldest_event_age_seconds == 0.0
+        assert gauges.oldest_queued_age_seconds == 0.0
+
+    async def test_a_committed_delivery_appears_as_an_undispatched_event(
+        self, db_session: AsyncSession
+    ) -> None:
+        await repo.create_job_with_outbox(db_session, a_job("gauge-one"))
+        await db_session.flush()
+
+        gauges = await repo.read_queue_gauges(db_session)
+
+        assert gauges.undispatched_events == 1
+
+    async def test_the_age_is_measured_against_the_database_clock(
+        self, db_session: AsyncSession
+    ) -> None:
+        """Both instants are the server's.
+
+        Comparing a database timestamp against the worker's own `datetime.now()` is how a few
+        seconds of clock drift becomes a queue that appears to hold work from the future --
+        and a negative age reads as a bug in the dashboard rather than in the clock.
+        """
+        created = await repo.create_job_with_outbox(db_session, a_job("gauge-age"))
+        await db_session.flush()
+        # Backdated through the row rather than by waiting, so the test takes no time.
+        await db_session.execute(
+            update(OutboxEvent)
+            .where(OutboxEvent.job_id == created.job.id)
+            .values(created_at=datetime.now(UTC) - timedelta(minutes=5))
+            .execution_options(synchronize_session=False)
+        )
+
+        gauges = await repo.read_queue_gauges(db_session)
+
+        assert 290 <= gauges.oldest_event_age_seconds <= 310
+
+    async def test_a_queued_job_is_counted_and_aged(self, db_session: AsyncSession) -> None:
+        created = await repo.create_job_with_outbox(db_session, a_job("gauge-queued"))
+        await repo.transition_job_state(
+            db_session, created.job.id, expected=JobState.ACCEPTED, target=JobState.QUEUED
+        )
+        await db_session.flush()
+
+        gauges = await repo.read_queue_gauges(db_session)
+
+        assert gauges.queued_jobs == 1
+        assert gauges.running_jobs == 0
+
+    async def test_a_job_past_its_deadline_is_reported_as_stuck(
+        self, db_session: AsyncSession
+    ) -> None:
+        """The signal that something went wrong rather than slowly.
+
+        A job past its deadline that is still marked running means the worker that owned it
+        neither published a partial report nor stopped -- it was killed, or it is wedged.
+        Nothing else in this system reports that.
+        """
+        created = await repo.create_job_with_outbox(db_session, a_job("gauge-stuck"))
+        await repo.transition_job_state(
+            db_session, created.job.id, expected=JobState.ACCEPTED, target=JobState.QUEUED
+        )
+        await repo.transition_job_state(
+            db_session,
+            created.job.id,
+            expected=JobState.QUEUED,
+            target=JobState.RUNNING,
+            deadline_at=datetime.now(UTC) - timedelta(minutes=1),
+        )
+        await db_session.flush()
+
+        gauges = await repo.read_queue_gauges(db_session)
+
+        assert gauges.running_jobs == 1
+        assert gauges.jobs_past_deadline == 1
+
+    async def test_a_running_job_inside_its_deadline_is_not_stuck(
+        self, db_session: AsyncSession
+    ) -> None:
+        created = await repo.create_job_with_outbox(db_session, a_job("gauge-running"))
+        await repo.transition_job_state(
+            db_session, created.job.id, expected=JobState.ACCEPTED, target=JobState.QUEUED
+        )
+        await repo.transition_job_state(
+            db_session,
+            created.job.id,
+            expected=JobState.QUEUED,
+            target=JobState.RUNNING,
+            deadline_at=datetime.now(UTC) + timedelta(minutes=20),
+        )
+        await db_session.flush()
+
+        gauges = await repo.read_queue_gauges(db_session)
+
+        assert gauges.running_jobs == 1
+        assert gauges.jobs_past_deadline == 0
+
+    async def test_one_statement_rather_than_six(self, db_session: AsyncSession) -> None:
+        """Six round trips on a connection from a pool of five, on an interval, is a cost
+        this host notices. The subqueries are what keep it to one."""
+        source = (PROJECT_ROOT / "app/db/repositories.py").read_text()
+        body = source.split("async def read_queue_gauges")[1].split("\ndef ")[0]
+
+        assert body.count("await session.execute") == 1
+        assert "scalar_subquery()" in body

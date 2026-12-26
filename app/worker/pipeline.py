@@ -38,6 +38,7 @@ from app.core.exceptions import (
     PolicyRejectionError,
     PRGuardError,
 )
+from app.core.metrics import Metric, Stopwatch, count, observe
 from app.core.ports import (
     Checkout,
     DependencyMaterializer,
@@ -185,7 +186,26 @@ class _SuiteRunner:
             deps_path=self._deps,
             phase=phase,
         )
-        run = classify(await self._ports.runner.run(spec))
+        with Stopwatch(Metric.SANDBOX_DURATION, phase=str(phase)) as watch:
+            run = classify(await self._ports.runner.run(spec))
+
+        if run.outcome is SuiteOutcome.OUT_OF_MEMORY:
+            count(Metric.SANDBOX_OUT_OF_MEMORY, phase=str(phase))
+        elif run.outcome is SuiteOutcome.TIMED_OUT:
+            count(Metric.SANDBOX_TIMED_OUT, phase=str(phase), after_seconds=watch.elapsed)
+        if phase is SandboxPhase.INITIAL_TEST:
+            count(
+                Metric.INITIAL_TEST_PASSED
+                if run.outcome is SuiteOutcome.PASSED
+                else Metric.INITIAL_TEST_FAILED
+            )
+        elif phase is SandboxPhase.PATCH_VERIFICATION:
+            count(
+                Metric.PATCH_VERIFIED
+                if run.outcome is SuiteOutcome.PASSED
+                else Metric.PATCH_UNVERIFIED
+            )
+
         return SuiteResult(
             outcome=run.outcome,
             stdout=run.stdout,
@@ -255,6 +275,12 @@ async def review(ports: Ports, identity: Identity, deadline: datetime) -> Outcom
     pull_request = await _describe(ports, identity)
     state = GraphState(pull_request=pull_request, deadline_at=deadline)
 
+    with Stopwatch(Metric.JOB_DURATION, repository=identity.repository):
+        return await _reviewed(ports, identity, state)
+
+
+async def _reviewed(ports: Ports, identity: Identity, state: GraphState) -> Outcome:
+    """The body of `review`, so the timer wraps every exit including the raised ones."""
     try:
         async with ports.fetcher.checkout(
             repository=identity.repository, sha=identity.head_sha, job_id=str(identity.job_id)
@@ -277,6 +303,7 @@ async def review(ports: Ports, identity: Identity, deadline: datetime) -> Outcom
     except InfrastructureError:
         # Published before re-raising, so a reader is told the run could not finish rather
         # than left watching a check that never reports. The raise is what makes ARQ retry.
+        count(Metric.JOB_INFRASTRUCTURE_RETRY, repository=identity.repository)
         await _publish(ports, identity, state.with_(terminal_reason=graph.INFRASTRUCTURE_REASON))
         raise
 
@@ -381,6 +408,7 @@ async def _publish(
         # says so. Raising here would have the whole job retried, and the second run would
         # spend another sandbox and another model budget to reach the same report.
         logger.warning("could not publish the report", extra={"error": type(error).__name__})
+        count(Metric.COMMENT_FAILED, error=type(error).__name__)
         await _record_publication(ports, identity, None, PublicationState.FAILED, error)
         # `FAILED_INFRA`, because the review itself is intact: what failed was reaching
         # GitHub, and calling that an unverified patch would misattribute it.
@@ -388,6 +416,9 @@ async def _publish(
         return Outcome(JobState.FAILED_INFRA, str(verdict), None, state.patch_attempts, len(body))
 
     await _record_publication(ports, identity, comment_id, publication, None)
+    count(Metric.COMMENT_PUBLISHED, repository=identity.repository, state=str(publication))
+    if state.patch_attempts:
+        observe(Metric.PATCH_ATTEMPTS, state.patch_attempts, unit="count")
     terminal = TERMINAL_STATE_FOR_VERDICT[verdict]
     await _finish(ports, identity, terminal)
     return Outcome(terminal, str(verdict), comment_id, state.patch_attempts, len(body))
