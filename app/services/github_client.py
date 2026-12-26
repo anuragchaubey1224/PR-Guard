@@ -67,6 +67,13 @@ offset turns one unlucky moment into a pattern."""
 RETRYABLE_STATUSES: Final = frozenset({500, 502, 503, 504})
 
 PER_PAGE: Final = 100
+MAX_COMMENTS_SCANNED: Final = 300
+"""How far back to look for our own comment.
+
+Bounded because the search runs on every publication, and a thread with two thousand comments
+would cost twenty round trips before anything is written. Our comment is edited in place every
+run, so on a pull request this agent has reviewed it is recent by definition.
+"""
 """GitHub's maximum. Fewer would mean more round trips for the same answer."""
 
 
@@ -498,3 +505,51 @@ class GitHubClient:
             "the diff could not be fetched",
             context={"attempts": MAX_ATTEMPTS, "error": type(last_error).__name__},
         )
+
+    async def list_issue_comments(self, repository: str, number: int) -> tuple[dict[str, Any], ...]:
+        """Every comment on the pull request's conversation, up to a bound.
+
+        Pull-request review comments live at a different endpoint and are not these: the
+        report is one comment on the conversation, not a note attached to a line.
+        """
+        pages = await self._paginate(
+            f"/repos/{repository}/issues/{number}/comments",
+            params={},
+            stop_after=MAX_COMMENTS_SCANNED,
+        )
+        return tuple(page for page in pages if isinstance(page, dict))
+
+    async def create_issue_comment(self, repository: str, number: int, body: str) -> int:
+        """Post the report. The one write this App is permitted to make."""
+        response = await self.request(
+            "POST", f"/repos/{repository}/issues/{number}/comments", json={"body": body}
+        )
+        return self._comment_id(response, f"/repos/{repository}/issues/{number}/comments")
+
+    async def update_issue_comment(self, repository: str, comment_id: int, body: str) -> int:
+        """Edit the report in place.
+
+        A 404 is raised as `LookupError` rather than as an outage: somebody deleting the
+        comment is an ordinary thing for them to do, and the caller's answer to it is to look
+        for another one rather than to retry.
+        """
+        path = f"/repos/{repository}/issues/comments/{comment_id}"
+        response = await self.request("PATCH", path, json={"body": body})
+        if response.status_code == 404:
+            raise LookupError(f"comment {comment_id} is gone")
+        return self._comment_id(response, path)
+
+    @staticmethod
+    def _comment_id(response: httpx.Response, path: str) -> int:
+        if response.status_code >= 400:
+            raise GitHubUnavailableError(
+                "GitHub refused the comment",
+                context={"path": path, "status": response.status_code},
+            )
+        payload = response.json()
+        identifier = payload.get("id") if isinstance(payload, dict) else None
+        if not isinstance(identifier, int):
+            raise GitHubUnavailableError(
+                "GitHub accepted the comment but returned no id", context={"path": path}
+            )
+        return identifier
