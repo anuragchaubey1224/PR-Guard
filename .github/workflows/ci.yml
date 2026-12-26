@@ -104,3 +104,39 @@ jobs:
       - name: Stop the services
         if: always()
         run: make services-down
+
+  audit:
+    name: dependency audit
+    runs-on: ubuntu-latest
+    # Its own job, so a newly disclosed advisory against a dependency this project has not
+    # changed does not fail the lint-and-type job and leave somebody wondering what they
+    # broke. The two answer different questions and should fail separately.
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --all-groups
+
+      - name: Audit the locked dependency tree
+        # Against the lockfile, which is what ships: auditing the declared ranges would
+        # report on versions this project does not install. `pip-audit` resolves the
+        # installed set from the environment uv just built.
+        run: uv run --with pip-audit pip-audit --strict --progress-spinner off
+
+      - name: Check the images for known vulnerabilities
+        # The base images are pinned by digest, so this is the step that says when a pinned
+        # digest has become one worth moving off. It does not fail the build: a base image
+        # advisory is a thing to schedule, not a reason to block an unrelated change.
+        continue-on-error: true
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: .
+          severity: HIGH,CRITICAL
+          exit-code: "0"

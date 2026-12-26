@@ -78,6 +78,15 @@ SECRET_SHAPES: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"),
     re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
     re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    # An `Authorization` header's value. The exception to the rule below: the token itself is
+    # an opaque string and would never be matched on its own, but a string that follows
+    # `Authorization: Bearer` is a credential by construction -- no other thing appears
+    # there. A test suite that prints a failing request's headers leaks one this way, and
+    # that is a common enough way to debug an API client that it is worth the pattern.
+    # No capture group: `sub` replaces the whole match, so the header name goes too. That is
+    # the right trade -- a line reading `[REDACTED]` is unambiguous, and keeping the name
+    # would need a variable-length lookbehind that `re` does not support.
+    re.compile(r"(?i)\bauthorization\s*:\s*(?:bearer|token|basic)\s+[A-Za-z0-9._~+/=-]{8,}"),
     # A JSON Web Token: three base64url segments. Anchored on the `eyJ` that a base64-encoded
     # `{"` always produces, so it does not match base64 in general.
     re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
