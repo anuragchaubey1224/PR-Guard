@@ -34,7 +34,14 @@ target_metadata = Base.metadata
 
 
 def _database_url() -> str:
-    return get_settings().database_url
+    """The database to migrate.
+
+    `alembic.ini` carries no URL, so this normally comes from validated settings. A
+    programmatic caller may set one on the config object instead, which is how the test
+    harness points migrations at its own database without touching the process environment
+    or the settings cache.
+    """
+    return config.get_main_option("sqlalchemy.url") or get_settings().database_url
 
 
 def _configure(**kwargs: object) -> None:

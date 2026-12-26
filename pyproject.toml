@@ -104,7 +104,11 @@ pythonpath = ["."]
 # Plain `pytest` runs the fast tier only; the heavier tiers are opt-in.
 addopts = "-q --strict-markers --strict-config -m 'not integration and not docker'"
 asyncio_mode = "auto"
-asyncio_default_fixture_loop_scope = "function"
+# One event loop for the whole session. The engine and the migrated schema are built once
+# per session, and a fixture created in one loop cannot be awaited from another: with
+# per-test loops the connection belongs to a loop the test is not running in.
+asyncio_default_fixture_loop_scope = "session"
+asyncio_default_test_loop_scope = "session"
 markers = [
     "unit: fast, no I/O and no external services (default tier)",
     "integration: requires PostgreSQL and Redis from docker-compose.test.yml",

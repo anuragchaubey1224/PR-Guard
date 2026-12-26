@@ -1,0 +1,77 @@
+# Backing services for the integration and docker test tiers.
+#
+# Not a deployment: this file exists so tests run against the real PostgreSQL and Redis
+# rather than a substitute. Two things are deliberate.
+#
+# The server settings mirror the production budget from the capacity plan, `max_connections`
+# most of all. The pool is sized against a 20-connection ceiling and takes no overflow, so
+# running tests against the default of 100 would leave that decision untested and let a
+# connection leak reach the 1 GB host undiscovered.
+#
+# Data lives in tmpfs and ports are non-default. Tests are free to be destructive, a test
+# run leaves nothing on disk, and nothing here can collide with a real database on 5432.
+
+name: prguard-test
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: prguard
+      POSTGRES_PASSWORD: prguard
+      POSTGRES_DB: prguard_test
+      # The test cluster is thrown away, so skip the durability work.
+      PGDATA: /var/lib/postgresql/data
+    command:
+      - postgres
+      - -c
+      - shared_buffers=96MB
+      - -c
+      - work_mem=4MB
+      - -c
+      - maintenance_work_mem=32MB
+      - -c
+      - max_connections=20
+      - -c
+      - effective_cache_size=256MB
+      # Safe only because this data is disposable: it removes the disk sync from every
+      # commit, which is most of the runtime of a transactional test suite.
+      - -c
+      - fsync=off
+      - -c
+      - synchronous_commit=off
+      - -c
+      - full_page_writes=off
+    ports:
+      - "55433:5432"
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U prguard -d prguard_test"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+      start_period: 2s
+
+  redis:
+    image: redis:7-alpine
+    command:
+      - redis-server
+      - --maxmemory
+      - 48mb
+      - --maxmemory-policy
+      - noeviction
+      # Postgres is the durable record. No snapshot and no append-only file means no fork
+      # on save, which is what would double this container's resident memory.
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+    ports:
+      - "56379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+      start_period: 1s

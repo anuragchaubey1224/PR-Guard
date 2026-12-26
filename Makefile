@@ -2,9 +2,10 @@
 # lockfile is the single source of dependency truth.
 
 UV ?= uv
+COMPOSE ?= docker compose -f docker-compose.test.yml
 
 .DEFAULT_GOAL := help
-.PHONY: help install fmt lint type test check
+.PHONY: help install fmt lint type test test-integration check services-up services-down services-logs
 
 help:
 	@echo "install  install locked dependencies into .venv"
@@ -12,6 +13,12 @@ help:
 	@echo "lint     ruff format check + ruff lint"
 	@echo "type     mypy (strict)"
 	@echo "test     pytest, fast tier only"
+	@echo ""
+	@echo "services-up     start PostgreSQL and Redis for the heavier tiers"
+	@echo "services-down   stop them and discard their data"
+	@echo "services-logs   tail the service logs"
+	@echo "test-integration  pytest, integration tier (needs services-up)"
+	@echo ""
 	@echo "check    lint + type + test"
 
 install:
@@ -30,5 +37,19 @@ type:
 
 test:
 	$(UV) run pytest
+
+# Waits for both healthchecks, so the next command can assume the services are usable.
+services-up:
+	$(COMPOSE) up -d --wait
+
+services-down:
+	$(COMPOSE) down -v --remove-orphans
+
+services-logs:
+	$(COMPOSE) logs -f
+
+# Overrides the default marker filter from pyproject; the fast tier excludes this tier.
+test-integration:
+	$(UV) run pytest -m integration -o addopts=""
 
 check: lint type test
