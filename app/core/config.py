@@ -128,6 +128,7 @@ class Settings(BaseSettings):
 
     # ------------------------------------------------------------------ sandbox ---
     sandbox_image: str | None = None
+    deps_image: str | None = None
     sandbox_memory: str = "256m"
     sandbox_cpus: PositiveFloat = 0.5
     sandbox_pids_limit: PositiveInt = 128
