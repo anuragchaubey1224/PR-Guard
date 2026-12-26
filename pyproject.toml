@@ -1,0 +1,109 @@
+[project]
+name = "prguard"
+version = "0.1.0"
+description = "Autonomous, sandboxed pull-request review and self-healing CI agent"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+
+# Runtime dependencies only. Version floors are deliberately loose; exact
+# reproducibility comes from the committed uv.lock, not from pinning here.
+dependencies = [
+    "fastapi>=0.115",
+    "uvicorn[standard]>=0.32",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "asyncpg>=0.30",
+    "alembic>=1.14",
+    "arq>=0.28",
+    "redis>=5.2",
+    "httpx>=0.28",
+    "docker>=7.1",
+    "langgraph>=1.3",
+    "langchain-core>=1.0",
+]
+
+# PEP 735 group rather than an extra: these are never shipped in the runtime
+# image, and `uv sync` installs them for local work and CI by default.
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=1.0",
+    "ruff>=0.17",
+    "mypy>=2.0",
+]
+
+# PRGuard is an application, not a library: nothing is built or installed from
+# this project itself. Tests and tooling import `app` from the repository root.
+[tool.uv]
+package = false
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+src = ["app", "tests"]
+
+[tool.ruff.lint]
+select = [
+    "E",      # pycodestyle errors
+    "W",      # pycodestyle warnings
+    "F",      # pyflakes
+    "I",      # import sorting
+    "N",      # naming
+    "UP",     # pyupgrade
+    "ASYNC",  # blocking calls inside async functions (working agreement 5)
+    "S",      # bandit: subprocess, hashing, hardcoded secrets
+    "B",      # bugbear
+    "A",      # shadowed builtins
+    "C4",     # comprehensions
+    "DTZ",    # timezone-naive datetimes
+    "T20",    # stray print()
+    "PT",     # pytest style
+    "RET",    # return flow
+    "SIM",    # simplifications
+    "TID",    # tidy imports
+    "ARG",    # unused arguments
+    "PTH",    # pathlib over os.path
+    "RUF",
+]
+# Line length is enforced by the formatter, not the linter.
+ignore = ["E501"]
+
+[tool.ruff.lint.per-file-ignores]
+# Tests assert, and they carry deliberately fake secrets as fixtures.
+"tests/**" = ["S101", "S105", "S106", "ARG001", "ARG002"]
+# FastAPI's Depends()/Query() defaults are function calls by design.
+"app/api/**" = ["B008"]
+
+[tool.ruff.lint.flake8-tidy-imports]
+ban-relative-imports = "all"
+
+[tool.ruff.lint.isort]
+known-first-party = ["app"]
+
+[tool.mypy]
+python_version = "3.12"
+files = ["app", "tests"]
+strict = true
+warn_unreachable = true
+show_error_codes = true
+plugins = ["pydantic.mypy"]
+
+[[tool.mypy.overrides]]
+# These ship without inline type information.
+module = ["docker.*", "arq.*", "asyncpg.*"]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+minversion = "8.0"
+testpaths = ["tests"]
+pythonpath = ["."]
+# Plain `pytest` runs the fast tier only; the heavier tiers are opt-in.
+addopts = "-q --strict-markers --strict-config -m 'not integration and not docker'"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+markers = [
+    "unit: fast, no I/O and no external services (default tier)",
+    "integration: requires PostgreSQL and Redis from docker-compose.test.yml",
+    "docker: requires a working Docker Engine on the host",
+]
