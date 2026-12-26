@@ -113,15 +113,26 @@ class Database:
         from `InfrastructureError.retryable` and the API maps it to a 503; a raw driver
         exception would reach both as an unclassified fault.
 
-        Only connection failures. `IntegrityError` and `ProgrammingError` are siblings of
-        `OperationalError`, not subclasses, and they report our own bugs -- a constraint we
-        violated, a statement we got wrong. Translating those would dress a defect up as a
-        retryable outage.
+        `OSError` is in the list because the asyncpg dialect does not wrap a failure to
+        *establish* a connection: a refused port arrives as a bare `ConnectionRefusedError`,
+        never as `OperationalError`. Catching only the SQLAlchemy errors leaves the most
+        ordinary outage of all -- the database is not running -- unclassified. `ping()`
+        catches it for the same reason.
+
+        It is the one broad clause here, and it is accepted knowingly: an unrelated `OSError`
+        raised inside a caller's block would be reported as a database outage. That reading is
+        still closer to right than "fatal", and every caller of this method is doing database
+        work inside it.
+
+        Not `IntegrityError` or `ProgrammingError`, which are siblings of `OperationalError`
+        rather than subclasses. Those report our own bugs -- a constraint we violated, a
+        statement we got wrong -- and translating them would dress a defect up as a retryable
+        outage.
         """
         try:
             async with self.sessionmaker() as session, session.begin():
                 yield session
-        except (OperationalError, InterfaceError) as exc:
+        except (OperationalError, InterfaceError, OSError) as exc:
             raise DatabaseUnavailableError("the database connection failed") from exc
 
     async def ping(self) -> None:

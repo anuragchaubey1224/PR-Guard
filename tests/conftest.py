@@ -179,6 +179,44 @@ def database(engine: AsyncEngine) -> Database:
     )
 
 
+@pytest_asyncio.fixture(scope="module", loop_scope="session")
+async def dedicated_database(database_url: str, postgres_available: None) -> AsyncIterator[str]:
+    """A migrated database belonging to one test module, dropped when it finishes.
+
+    For tests that commit for real, which rollback isolation cannot serve. Sharing the
+    suite's database with those is worse than it looks: cleaning up afterwards deadlocks
+    against an open `db_session`, and cleaning up beforehand leaves the last test's rows
+    behind for every other file to trip over.
+
+    Module scope rather than per test, so the migration runs once; a test that needs an empty
+    table deletes rows on the way in.
+    """
+    name = f"prguard_module_{uuid4().hex[:12]}"
+    admin = create_async_engine(database_url, poolclass=NullPool, isolation_level="AUTOCOMMIT")
+    try:
+        async with admin.connect() as connection:
+            await connection.execute(text(f'CREATE DATABASE "{name}"'))
+        url = make_url(database_url).set(database=name).render_as_string(hide_password=False)
+        try:
+            await asyncio.to_thread(upgrade_to_head, url)
+            yield url
+        finally:
+            async with admin.connect() as connection:
+                await connection.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+    finally:
+        await admin.dispose()
+
+
+@pytest_asyncio.fixture(scope="module", loop_scope="session")
+async def dedicated_engine(dedicated_database: str) -> AsyncIterator[AsyncEngine]:
+    """An engine on the module's own database, for reading back what the code committed."""
+    created = create_async_engine(dedicated_database, poolclass=NullPool)
+    try:
+        yield created
+    finally:
+        await created.dispose()
+
+
 @pytest_asyncio.fixture(loop_scope="session")
 async def throwaway_database(database_url: str, postgres_available: None) -> AsyncIterator[str]:
     """A fresh, empty database of its own, dropped when the test ends.

@@ -28,7 +28,13 @@ from app.db.session import connect_args
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # `disable_existing_loggers=False`, against the default. `fileConfig` otherwise disables
+    # every logger the config does not name, and a disabled logger emits nothing ever again.
+    # In a process that runs migrations and then does something else -- the test harness, or
+    # any tool that upgrades a schema before serving -- that silently switches off the whole
+    # application's logging. Migrations configure their own output; they do not get to
+    # un-configure everyone else's.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 
