@@ -11,7 +11,23 @@ PRGuard never commits, pushes, or merges agent changes. Output is a PR comment o
 - **The outbox dispatcher is in-process.** It runs as a lightweight async task managed by the ARQ worker lifecycle; it is not a separate process or container.
 - **Trusted code and untrusted code are separated.** The worker fetches the exact PR head SHA on the host. The sandbox runs with `--network none`, so it cannot clone code or download dependencies. Repository credentials stay in the trusted host/worker.
 - **Test failures and infrastructure failures are different.** Deterministic test failures consume patch attempts (max 3). Infrastructure failures follow a separate bounded retry policy and never consume patch attempts.
-- **One sandbox job at a time** until load testing proves more is safe.
+- **Only same-repository pull requests are processed.** Pull requests opened from forks are
+  recorded as skipped without a checkout and without any model spend: they are the abuse
+  surface for both host execution and billed LLM usage.
+- **No untrusted code ever runs with network access.** Dependencies are materialized in two
+  trusted stages — a networked, wheel-only download that executes no package code, then an
+  offline install into a `/deps` directory — and that directory is mounted read-only into the
+  network-isolated test container.
+- **The trusted checkout is never mounted.** The worker fetches the exact SHA into a staging
+  directory and exports a clean tree from it; only the export, which contains no `.git` and
+  therefore no credentials, hooks, submodules or LFS pointers, reaches a container.
+- **Work for one pull request does not overlap.** When a new delivery is accepted, earlier
+  non-terminal jobs for the same pull request are superseded, and the worker re-checks before
+  publishing so a stale revision is never reviewed.
+- **Every job has a global wall-clock deadline**, not only per-step timeouts. On breach the
+  job publishes an honest partial report instead of being killed mid-run and retried.
+- **One container at a time, globally**, counting the dependency stages; and images are never
+  built on the host.
 
 ## Components
 
@@ -22,6 +38,10 @@ PRGuard never commits, pushes, or merges agent changes. Output is a PR comment o
 - **Outbox dispatcher**: an async task inside the ARQ worker process that moves committed outbox events into Redis/ARQ.
 - **Redis**: ARQ dispatch queue.
 - **ARQ worker (trusted)**: checks out the PR head SHA, runs sandboxes, drives the LangGraph workflow, publishes the comment.
+- **Dependency materializer (trusted)**: resolves the pull request's declared dependencies into
+  a read-only `/deps` directory in two stages — a networked wheel-only download, then an offline
+  install — so no untrusted package code is ever executed with network access, on the host, or
+  inside the test container.
 - **Docker sandbox (untrusted)**: fresh, ephemeral container per test run or patch verification. Force-removed after execution.
 - **LangGraph agents**: Code Reviewer (tests pass), Analyzer, Patch Generator, and Verifier (tests fail).
 - **External LLM APIs**: used by the agents so no local model is hosted.
@@ -31,13 +51,17 @@ PRGuard never commits, pushes, or merges agent changes. Output is a PR comment o
 | Control | Setting |
 |---|---|
 | Network | `--network none` |
-| Memory | `--memory="256m"` |
+| Memory | `--memory="256m" --memory-swap="256m"` (cannot escape into host swap) |
 | CPU | `--cpus="0.5"` |
-| Filesystem | Read-only container root; bounded writable `/tmp`; initial checkout mounted read-only; a separate disposable workspace is writable only for patch verification |
+| Processes | `--pids-limit=128` |
+| Filesystem | Read-only container root; `--tmpfs /tmp:rw,noexec,nosuid,size=64m`; clean export mounted read-only; a separate disposable workspace is writable only for patch verification |
+| Dependencies | `/deps` mounted read-only, built by the trusted materializer; no package manager runs inside the sandbox |
+| Interpreter | `PYTHONPATH=/deps`, `PYTHONDONTWRITEBYTECODE=1`, `PYTHONPYCACHEPREFIX=/tmp`, `HOME=/tmp`, `pytest -q -p no:cacheprovider` so a read-only root is survivable |
 | Privileges | all Linux capabilities dropped, `no-new-privileges` |
 | Docker socket | not mounted |
 | Secrets | not mounted or injected |
-| Lifecycle | fresh container per run, force-removed afterwards |
+| Output | captured with byte and line caps, redacted at capture time |
+| Lifecycle | fresh container per run, force-removed in `finally` |
 
 **Diagram legend:** 🔵 trusted application services · 🟡 persistent data · 🟠 queue · 🟣 AI agents · 🔴 untrusted sandbox · 🟢 outcome · ⚫ external systems
 
@@ -63,7 +87,8 @@ flowchart TD
     DISP["📤 Outbox dispatcher<br/>in ARQ worker process"]:::app
     RQ[("🟥 Redis<br/>ARQ queue")]:::queue
     W["⚙️ ARQ worker<br/>trusted · one job at a time"]:::app
-    CO["📥 Trusted checkout<br/>exact PR head SHA"]:::app
+    CO["📥 Trusted checkout<br/>exact PR head SHA<br/>clean export · no .git"]:::app
+    DEP["📦 Dependency materializer<br/>trusted · wheels only<br/>no untrusted code executed"]:::app
     SB{{"🧪 Ephemeral Docker sandbox<br/>--network none · pytest"}}:::sandbox
     PW["📂 Disposable patch workspace<br/>writable only for verification"]:::app
     LLM(["🧠 External LLM API"]):::ext
@@ -86,6 +111,9 @@ flowchart TD
     DISP ==>|"enqueue job ID"| RQ
     RQ ==> W
     W ==> CO
+    W ==> DEP
+    DEP -->|"read-only /deps mount"| SB
+    DEP -->|"read-only /deps mount"| SB2
     CO -->|"read-only mount"| SB
     CO -->|"copy exact SHA"| PW
     PW -->|"bounded writable mount"| SB2
@@ -144,7 +172,8 @@ flowchart TD
             W["⚙️ ARQ worker process<br/>trusted · includes outbox task"]:::app
             RQ[("🟥 Redis")]:::queue
             PG[("🐘 PostgreSQL")]:::data
-            CO["📥 Trusted checkout<br/>initial input read-only"]:::app
+            CO["📥 Trusted checkout<br/>staging never mounted<br/>clean export mounted"]:::app
+            DEP["📦 Dependency materializer<br/>wheel download then offline install"]:::app
             PW["📂 Disposable patch workspace<br/>bounded writable mount"]:::app
         end
 
@@ -167,6 +196,9 @@ flowchart TD
     SEC -.->|"injected into"| W
     W -->|"fetch exact PR SHA"| GH
     W --> CO
+    W --> DEP
+    DEP -->|"wheel download only"| NET
+    DEP -->|"read-only /deps mount"| SB
     CO -->|"read-only initial-test mount"| SB
     CO -->|"copy exact SHA"| PW
     PW -->|"writable only for verification"| SB
@@ -342,6 +374,30 @@ sequenceDiagram
 
 ## Operational Constraints
 
-- Initial target: one EC2 `t2.micro`/`t3.micro`-class 1 GB host running Docker Compose with Nginx, FastAPI, Redis, PostgreSQL, and one ARQ worker.
-- Concurrency is limited to one sandbox job until load testing shows more is safe.
-- Cost is not zero by default. AWS Free Tier eligibility and AWS/external LLM charges depend on account, region, and usage.
+- Target host: one EC2 `t2.micro`/`t3.micro`-class 1 GB instance running Docker Compose with
+  Nginx, FastAPI, Redis, PostgreSQL, and one ARQ worker.
+- Concurrency is one container at a time, dependency stages included, until load testing shows
+  headroom.
+- Cost is not zero by default. Free Tier eligibility is time-limited per account, and external
+  LLM usage is billed by the provider regardless of host choice.
+
+### Capacity on a 1 GB host
+
+The budget only closes with explicit service limits; these are build targets, to be replaced by
+measured values after load testing.
+
+| Process | Target RSS | How it is held there |
+|---|---:|---|
+| OS and kernel | 180 MB | minimal AMI, `vm.swappiness=10` |
+| Docker daemon + containerd | 120 MB | no host builds, periodic prune |
+| Nginx | 15 MB | one worker process, small buffers |
+| PostgreSQL | 140 MB | `shared_buffers=96MB`, `work_mem=4MB`, `max_connections=20` |
+| Redis | 40 MB | `maxmemory=48mb`, `noeviction`, persistence disabled (Postgres is the record) |
+| FastAPI | 90 MB | one uvicorn worker; imports no Docker or agent code |
+| ARQ worker (idle) | 120 MB | one process, `max_jobs=1`; imports no FastAPI |
+| Container (sandbox or dependency stage) | 256 MB hard cap | one at a time; swap disabled inside |
+
+Peak is therefore about 960 MB, with a 2 GB host swapfile absorbing control-plane spikes only.
+A sandbox may not swap: out-of-memory is classified and reported, never resolved by raising the
+limit. Disk is budgeted as well — checkouts, wheel caches and `/deps` directories are removed in
+`finally`, a janitor sweeps leftovers, and audit and report rows have a retention policy.
