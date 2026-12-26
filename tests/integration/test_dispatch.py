@@ -12,6 +12,7 @@ import json
 import logging
 import time
 from collections.abc import AsyncIterator, Iterator
+from datetime import datetime
 from typing import Any
 from uuid import UUID
 
@@ -31,12 +32,16 @@ from app.db import repositories as repo
 from app.db.models import OutboxEvent, PRJob
 from app.db.session import Database
 from app.main import create_app
+from app.worker import pipeline, tasks
 from app.worker.arq_worker import (
     CONTAINER_SLOT_KEY,
     DATABASE_KEY,
     REDACTOR_KEY,
     SETTINGS_KEY,
     WorkerCtx,
+    database_of,
+    redactor_of,
+    settings_of,
 )
 from app.worker.outbox_dispatcher import PR_JOB_TASK, dispatch_once, run_dispatcher
 from app.worker.tasks import OUTCOME_ALREADY_FINISHED, OUTCOME_COMPLETED, run_pr_job
@@ -314,6 +319,56 @@ class TestBlockingWorkDoesNotStopTheDispatcher:
         assert after == before, "a blocking call on the loop should have frozen the dispatcher"
 
 
+@pytest.fixture
+def a_review_that_only_moves_the_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Replace the review, keep the state machine.
+
+    These tests are about the path from a committed row to a worker, and that path is real
+    here: a real database, a real Redis, the real dispatcher and the real task. What is
+    replaced is the review itself, which would need a container, a model and GitHub -- all
+    three of which the Docker tier exercises for real in `test_end_to_end.py`.
+
+    The stand-in still makes the terminal transitions, because the durable state machine is
+    part of what these tests check: a stub that returned without moving the row would let a
+    broken transition pass as a successful dispatch.
+    """
+
+    async def _review(ports: Any, identity: Any, job_deadline: datetime) -> pipeline.Outcome:
+        async with ports.database.transaction() as session:
+            await repo.transition_job_state(
+                session, identity.job_id, expected=JobState.RUNNING, target=JobState.PUBLISHING
+            )
+            await repo.transition_job_state(
+                session,
+                identity.job_id,
+                expected=JobState.PUBLISHING,
+                target=JobState.SUCCEEDED,
+            )
+        return pipeline.Outcome(
+            state=JobState.SUCCEEDED,
+            verdict="tests_passed",
+            comment_id=77,
+            patch_attempts=0,
+            body_length=512,
+        )
+
+    def _ports(ctx: WorkerCtx) -> Any:
+        return pipeline.Ports(
+            settings=settings_of(ctx),
+            database=database_of(ctx),
+            redactor=redactor_of(ctx),
+            github=None,  # type: ignore[arg-type]
+            comments=None,  # type: ignore[arg-type]
+            fetcher=None,  # type: ignore[arg-type]
+            dependencies=None,  # type: ignore[arg-type]
+            runner=None,  # type: ignore[arg-type]
+            llm=None,  # type: ignore[arg-type]
+        )
+
+    monkeypatch.setattr(pipeline, "review", _review)
+    monkeypatch.setattr(tasks, "ports_of", _ports)
+
+
 class TestRunningADispatchedJob:
     @staticmethod
     def _worker_context(database: Database, config: Settings) -> WorkerCtx:
@@ -324,6 +379,7 @@ class TestRunningADispatchedJob:
             CONTAINER_SLOT_KEY: asyncio.Semaphore(1),
         }
 
+    @pytest.mark.usefixtures("a_review_that_only_moves_the_state")
     async def test_a_queued_job_runs_once_and_then_never_again(
         self, database: Database, queue: ArqRedis, reader: AsyncSession
     ) -> None:
@@ -369,6 +425,7 @@ class TestRunningADispatchedJob:
 
 
 class TestThePhaseGate:
+    @pytest.mark.usefixtures("a_review_that_only_moves_the_state")
     async def test_a_signed_webhook_ends_as_a_worker_log_naming_the_commit(
         self,
         dedicated_database: str,
@@ -376,10 +433,12 @@ class TestThePhaseGate:
         queue: ArqRedis,
         caplog: pytest.LogCaptureFixture,
     ) -> None:
-        """The gate for this phase, end to end.
+        """The gate for Phase 3, end to end.
 
         A signed delivery goes in at the HTTP edge; the outbox row comes out dispatched and
-        the worker logs the exact commit it was handed. Nothing between is stubbed.
+        the worker logs the exact commit it was handed. Everything between is real but the
+        review itself, which needs a container, a model and GitHub -- the Docker tier runs
+        that for real in `test_end_to_end.py`.
         """
         head_sha = "7e" + "4" * 38
         secret = "a-phase-three-webhook-secret"
