@@ -1,0 +1,38 @@
+# Version control
+.git
+.gitignore
+
+# Local environment and secrets: never let these enter a build context
+.env
+.env.*
+.venv
+venv
+*.pem
+*.key
+
+# Python caches and build artifacts
+__pycache__/
+*.py[cod]
+*.egg-info/
+.mypy_cache/
+.ruff_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Tests and local tooling are not part of the runtime image
+tests/
+Makefile
+docker-compose*.yml
+.github/
+deploy/
+
+# Documentation: only the README stays, since pyproject references it
+DOCS/
+*.md
+!README.md
+
+# Local artifacts
+*.log
+.DS_Store
+.workspaces/
