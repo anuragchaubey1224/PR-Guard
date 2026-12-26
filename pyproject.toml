@@ -41,7 +41,7 @@ package = false
 [tool.ruff]
 line-length = 100
 target-version = "py312"
-src = ["app", "tests"]
+src = ["app", "tests", "alembic"]
 
 [tool.ruff.lint]
 select = [
@@ -74,6 +74,9 @@ ignore = ["E501"]
 "tests/**" = ["S101", "S105", "S106", "ARG001", "ARG002"]
 # FastAPI's Depends()/Query() defaults are function calls by design.
 "app/api/**" = ["B008"]
+# Alembic's generated revisions follow its own template, and `op`/`sa` are the conventional
+# names a reviewer expects to see in a migration.
+"alembic/versions/**" = ["E402", "N999"]
 
 [tool.ruff.lint.flake8-tidy-imports]
 ban-relative-imports = "all"
@@ -83,7 +86,7 @@ known-first-party = ["app"]
 
 [tool.mypy]
 python_version = "3.12"
-files = ["app", "tests"]
+files = ["app", "tests", "alembic"]
 strict = true
 warn_unreachable = true
 show_error_codes = true
