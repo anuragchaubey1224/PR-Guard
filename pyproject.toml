@@ -18,6 +18,11 @@ dependencies = [
     "arq>=0.28",
     "redis>=5.2",
     "httpx>=0.28",
+    # GitHub App authentication signs a short-lived JWT with RS256, which needs a real
+    # asymmetric implementation. A personal access token would avoid it, but tokens belong
+    # to a person and outlive their purpose; an installation token is scoped and expires in
+    # an hour.
+    "pyjwt[crypto]>=2.10",
     "docker>=7.1",
     "langgraph>=1.3",
     "langchain-core>=1.0",
