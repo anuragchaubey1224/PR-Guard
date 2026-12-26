@@ -1,7 +1,190 @@
 """ARQ worker settings and process lifecycle.
 
-Boundary: queue adapter configuration and shared-resource ownership. Runs one job at a
-time, sets a job timeout above the global per-job deadline rather than relying on the
-default, owns the in-process outbox dispatcher task, holds the global semaphore that allows
-only one container anywhere at a time, and drains cleanly on shutdown.
+Boundary: queue adapter configuration and shared-resource ownership. Runs one job at a time,
+sets a job timeout above the global per-job deadline rather than relying on the default, owns
+the in-process outbox dispatcher task, holds the global semaphore that allows only one
+container anywhere at a time, and drains cleanly on shutdown.
+
+Settings are built by a function and injected through ARQ's own `ctx`, so importing this
+module reads no configuration and opens no connection. The worker process is started by
+`main()`; there is no module-level settings class for the same reason there is no
+module-level app in `app.main`.
 """
+
+import asyncio
+import logging
+from collections.abc import MutableMapping
+from typing import Any, Final
+
+from arq import run_worker
+from arq.connections import RedisSettings
+
+from app.core.config import Settings, get_settings
+from app.core.exceptions import ConfigurationError
+from app.core.logging import configure_logging
+from app.core.redaction import Redactor
+from app.db.session import Database
+
+logger = logging.getLogger(__name__)
+
+WorkerCtx = MutableMapping[Any, Any]
+"""ARQ hands every hook and task the same mutable mapping; these are our keys in it."""
+
+APPLICATION_NAME: Final = "worker"
+
+SETTINGS_KEY: Final = "prguard_settings"
+DATABASE_KEY: Final = "prguard_database"
+REDACTOR_KEY: Final = "prguard_redactor"
+CONTAINER_SLOT_KEY: Final = "prguard_container_slot"
+
+MAX_CONCURRENT_JOBS: Final = 1
+"""One job at a time, globally.
+
+The sandbox budget is 256 MB on a 1 GB host and is only ever spent once concurrently. Two
+jobs would also mean two checkouts and two dependency trees on the same disk.
+"""
+
+MAX_CONCURRENT_CONTAINERS: Final = 1
+"""The permit count for §1.6.
+
+Separate from `MAX_CONCURRENT_JOBS` because one job starts several containers in sequence --
+dependency materialization, the initial test run, each verification run -- and it is
+container creation, not the job, that the memory budget constrains.
+"""
+
+KEEP_RESULT_SECONDS: Final = 300.0
+"""How long a finished job's result stays in Redis.
+
+Short deliberately. The durable record of what happened is the `pr_jobs` row and its report;
+Redis holds 40 MB and is a dispatch queue, not an archive.
+"""
+
+HEALTH_CHECK_INTERVAL_SECONDS: Final = 30.0
+"""How often ARQ writes its own health key.
+
+Well under the hour ARQ defaults to, because this value sets how stale a worker's liveness
+signal can be before anyone notices it has stopped.
+"""
+
+
+def _required(ctx: WorkerCtx, key: str, expected: type[Any], what: str) -> Any:
+    value = ctx.get(key)
+    if not isinstance(value, expected):
+        raise ConfigurationError(f"the worker context carries no {what}")
+    return value
+
+
+def settings_of(ctx: WorkerCtx) -> Settings:
+    """The configuration this worker was started with."""
+    settings: Settings = _required(ctx, SETTINGS_KEY, Settings, "settings")
+    return settings
+
+
+def database_of(ctx: WorkerCtx) -> Database:
+    """The engine this process owns, created once at startup."""
+    database: Database = _required(ctx, DATABASE_KEY, Database, "database")
+    return database
+
+
+def redactor_of(ctx: WorkerCtx) -> Redactor:
+    """The redactor shared with the logging handlers and the audit writer."""
+    redactor: Redactor = _required(ctx, REDACTOR_KEY, Redactor, "redactor")
+    return redactor
+
+
+def container_slot_of(ctx: WorkerCtx) -> asyncio.Semaphore:
+    """The permit that must be held while any container exists.
+
+    Created at startup rather than at import, because a semaphore binds to the loop that is
+    running when it is first awaited.
+    """
+    slot: asyncio.Semaphore = _required(
+        ctx, CONTAINER_SLOT_KEY, asyncio.Semaphore, "container slot"
+    )
+    return slot
+
+
+async def startup(ctx: WorkerCtx) -> None:
+    """Open what the whole process shares, once.
+
+    Logging first, so engine construction and any failure after it are already structured and
+    already redacted. No connection is opened here: a database that is briefly down should
+    leave the worker running and retrying, not crash-loop it before it can report anything.
+    """
+    settings = settings_of(ctx)
+    ctx[REDACTOR_KEY] = configure_logging(
+        settings.log_level,
+        secrets=_secret_values(settings),
+    )
+    ctx[DATABASE_KEY] = Database.create(settings, application_name=APPLICATION_NAME)
+    ctx[CONTAINER_SLOT_KEY] = asyncio.Semaphore(MAX_CONCURRENT_CONTAINERS)
+
+    logger.info(
+        "worker started",
+        extra={
+            "environment": settings.env.value,
+            "max_jobs": MAX_CONCURRENT_JOBS,
+            "job_timeout_seconds": settings.arq_job_timeout_seconds,
+        },
+    )
+
+
+async def shutdown(ctx: WorkerCtx) -> None:
+    """Close what startup opened.
+
+    ARQ has already waited `job_completion_wait` for the running job by the time this is
+    called, so disposing the pool here cannot pull the connection out from under it.
+    """
+    database = ctx.get(DATABASE_KEY)
+    if isinstance(database, Database):
+        await database.dispose()
+    logger.info("worker stopped")
+
+
+def _secret_values(settings: Settings) -> tuple[str | None, ...]:
+    """Everything the redactor scrubs. The same list the API registers."""
+    return (
+        settings.github_webhook_secret.get_secret_value()
+        if settings.github_webhook_secret
+        else None,
+        settings.github_token.get_secret_value() if settings.github_token else None,
+        settings.llm_api_key.get_secret_value() if settings.llm_api_key else None,
+        settings.database_url,
+        settings.redis_url,
+    )
+
+
+def worker_settings(settings: Settings | None = None) -> dict[str, Any]:
+    """The keyword arguments ARQ builds its worker from.
+
+    A dict rather than the conventional `WorkerSettings` class: ARQ accepts either, and a
+    class would have to read configuration while this module was being imported.
+
+    `max_tries` is the infrastructure retry budget plus the first attempt. Retries are a
+    property of the job, not of the queue, and this is the ceiling the worker's own counter
+    is allowed to reach -- ARQ must not go on retrying past it.
+    """
+    config = settings or get_settings()
+    return {
+        # Registered in step 3.4, once there is a task to run.
+        "functions": (),
+        "redis_settings": RedisSettings.from_dsn(config.redis_url),
+        "on_startup": startup,
+        "on_shutdown": shutdown,
+        "max_jobs": MAX_CONCURRENT_JOBS,
+        "job_timeout": config.arq_job_timeout_seconds,
+        "max_tries": config.infra_retries_per_job + 1,
+        "job_completion_wait": config.worker_drain_timeout_seconds,
+        "keep_result": KEEP_RESULT_SECONDS,
+        "health_check_interval": HEALTH_CHECK_INTERVAL_SECONDS,
+        "ctx": {SETTINGS_KEY: config},
+    }
+
+
+def main() -> None:
+    """The worker process entry point."""
+    run_worker(worker_settings())
+
+
+if __name__ == "__main__":
+    main()
