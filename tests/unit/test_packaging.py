@@ -776,3 +776,65 @@ class TestRollbackIsDocumented:
 def _steps(job: str) -> list[dict[str, Any]]:
     steps: list[dict[str, Any]] = workflow()["jobs"][job]["steps"]
     return steps
+
+
+# ------------------------------------------------------------- the smoke test ---
+
+SMOKE = PROJECT_ROOT / "deploy" / "smoke.sh"
+
+
+class TestTheSmokeScriptAsksTheRightQuestion:
+    def test_it_waits_for_a_terminal_state_rather_than_the_202(self) -> None:
+        """Accepting a delivery is the easy half.
+
+        A `curl` that gets a 202 proves the edge and the database write. It says nothing
+        about whether a worker ever ran the job, which is the only question an operator
+        actually has after a deploy.
+        """
+        text = SMOKE.read_text()
+
+        assert "wait_for_a_terminal_state" in text
+        assert "FROM pr_jobs" in text
+
+    def test_it_knows_every_terminal_state(self) -> None:
+        """The list in the script and the enum in the code, asserted equal.
+
+        A new terminal state would otherwise make the script wait out its timeout and call a
+        working deployment broken -- the kind of failure that gets a smoke test deleted.
+        """
+        from app.core.enums import TERMINAL_JOB_STATES
+
+        case = re.search(r"\n\s+([a-z_|]+)\)\n\s+pass \"terminal", SMOKE.read_text())
+        assert case is not None, "the script matches no terminal states"
+        listed = set(case.group(1).split("|"))
+
+        assert listed == {state.value for state in TERMINAL_JOB_STATES}
+
+    def test_it_demands_exactly_202(self) -> None:
+        """A 200 would mean a redirect answered instead of the endpoint, and a 2xx range
+        check would accept it."""
+        assert '== "202"' in SMOKE.read_text()
+
+    def test_the_secret_never_reaches_a_command_line(self) -> None:
+        """A secret in an argument is in the process table and in the shell's history."""
+        text = SMOKE.read_text()
+
+        assert '-hmac "${secret}"' in text
+        assert "grep -E '^PRGUARD_GITHUB_WEBHOOK_SECRET='" in text
+
+    def test_it_signs_the_bytes_it_sends(self) -> None:
+        """Signing a re-serialized copy is the classic way to make a signature check pass
+        locally and fail in production."""
+        text = SMOKE.read_text()
+
+        assert "--data-binary" in text
+        assert "printf '%s' \"${payload}\"" in text
+
+    def test_it_touches_no_real_repository(self) -> None:
+        assert "does-not-exist" in SMOKE.read_text()
+
+    def test_it_checks_the_host_afterwards(self) -> None:
+        text = SMOKE.read_text()
+
+        assert "prguard.owner=prguard" in text
+        assert "free -m" in text
