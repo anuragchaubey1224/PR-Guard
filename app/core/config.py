@@ -159,6 +159,10 @@ class Settings(BaseSettings):
     # GitHub rejects a comment body over 65536 characters.
     comment_max_chars: Annotated[int, Field(gt=0, le=65_536)] = 60_000
 
+    # ------------------------------------------------------------------ janitor ---
+    janitor_interval_seconds: PositiveFloat = 300.0
+    janitor_workspace_age_seconds: PositiveFloat = 3_600.0
+
     # ---------------------------------------------------------------- retention ---
     audit_retention_days: PositiveInt = 30
     report_retention_days: PositiveInt = 180

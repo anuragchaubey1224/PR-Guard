@@ -8,9 +8,12 @@ no I/O, so the three consumers that need it can share one implementation:
   reach the database, a prompt and finally a public pull-request comment,
 * prompt building, as a last line of defence before text leaves for a model provider.
 
-Two mechanisms, because either alone is insufficient. Redaction *by value* removes known
+Three mechanisms, because no one of them is sufficient. Redaction *by value* removes known
 credentials wherever they appear, including inside a traceback. Redaction *by key* removes
 values whose field name says they are sensitive, even when the value itself is unknown.
+Redaction *by shape* removes strings that are recognisably credentials but belong to someone
+else -- a key a repository prints from its own `.env` was never registered here and never
+arrives under a field name we chose, so without it the first two see an ordinary string.
 
 Redaction is a safety net, not a licence: the rule remains that credentials are not passed
 to places that log.
@@ -59,6 +62,37 @@ end in `signature`.
 
 _NON_ALNUM = re.compile(r"[^a-z0-9]+")
 
+SECRET_SHAPES: tuple[re.Pattern[str], ...] = (
+    # A whole private key block, not just its header: redacting the header alone leaves the
+    # key itself in the log, which is the opposite of the point.
+    re.compile(
+        r"-----BEGIN [A-Z ]*PRIVATE KEY-----.*?-----END [A-Z ]*PRIVATE KEY-----",
+        re.DOTALL,
+    ),
+    # GitHub's own prefixes, which exist precisely so that a leaked token can be recognised.
+    re.compile(r"\bgh[pousr]_[A-Za-z0-9]{30,255}"),
+    re.compile(r"\bgithub_pat_[A-Za-z0-9_]{20,255}"),
+    # Model providers, which is what a repository's test suite is most likely to print.
+    re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"\bsk-[A-Za-z0-9]{32,}"),
+    re.compile(r"\bglpat-[A-Za-z0-9_-]{20,}"),
+    re.compile(r"\bxox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"\bAKIA[0-9A-Z]{16}\b"),
+    # A JSON Web Token: three base64url segments. Anchored on the `eyJ` that a base64-encoded
+    # `{"` always produces, so it does not match base64 in general.
+    re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}"),
+)
+"""Shapes that are credentials whoever owns them.
+
+Every one is anchored on a prefix its issuer chose to make leaks recognisable, or on a
+structure that is not plausibly anything else. Nothing here matches "a long opaque string":
+a 40-character hex digest is a commit SHA, PRGuard logs those deliberately, and a redactor
+that removed them would make every log line useless to the person reading it.
+
+False negatives are the accepted cost. This is a safety net under the rule that credentials
+are not passed to places that log, not a replacement for it.
+"""
+
 
 class Redactor:
     """Removes known secret values and sensitively-named fields from text and mappings."""
@@ -98,9 +132,15 @@ class Redactor:
         return any(normalised.endswith(f"_{word}") for word in self._keys)
 
     def text(self, value: str) -> str:
-        """Replace every registered secret found anywhere in the string."""
+        """Replace every registered secret and every recognisable credential shape.
+
+        Registered values first, because they are certain; shapes afterwards, over whatever is
+        left. A value that matched both ends up redacted once either way.
+        """
         for secret in self._secrets:
             value = value.replace(secret, REDACTED)
+        for shape in SECRET_SHAPES:
+            value = shape.sub(REDACTED, value)
         return value
 
     def mapping(self, data: Mapping[str, object]) -> dict[str, object]:

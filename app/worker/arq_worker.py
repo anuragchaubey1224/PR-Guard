@@ -26,6 +26,8 @@ from app.core.ports import JobQueue
 from app.core.redaction import Redactor
 from app.db import repositories as repo
 from app.db.session import Database
+from app.sandbox.docker_runner import DockerRunner
+from app.worker.janitor import run_janitor
 from app.worker.outbox_dispatcher import run_dispatcher
 
 logger = logging.getLogger(__name__)
@@ -41,6 +43,8 @@ REDACTOR_KEY: Final = "prguard_redactor"
 CONTAINER_SLOT_KEY: Final = "prguard_container_slot"
 DISPATCHER_TASK_KEY: Final = "prguard_dispatcher_task"
 HEARTBEAT_TASK_KEY: Final = "prguard_heartbeat_task"
+JANITOR_TASK_KEY: Final = "prguard_janitor_task"
+RUNNER_KEY: Final = "prguard_runner"
 
 QUEUE_KEY: Final = "redis"
 """ARQ's own key. It fills this before calling `on_startup`, which is what lets the
@@ -123,6 +127,14 @@ def container_slot_of(ctx: WorkerCtx) -> asyncio.Semaphore:
     return slot
 
 
+def runner_of(ctx: WorkerCtx) -> DockerRunner:
+    """The process's one sandbox runner."""
+    value = ctx.get(RUNNER_KEY)
+    if not isinstance(value, DockerRunner):
+        raise ConfigurationError("the worker context carries no sandbox runner")
+    return value
+
+
 def queue_of(ctx: WorkerCtx) -> JobQueue:
     """The queue client ARQ opened for this process."""
     queue = ctx.get(QUEUE_KEY)
@@ -189,6 +201,9 @@ async def startup(ctx: WorkerCtx) -> None:
     )
     ctx[DATABASE_KEY] = Database.create(settings, application_name=APPLICATION_NAME)
     ctx[CONTAINER_SLOT_KEY] = asyncio.Semaphore(MAX_CONCURRENT_CONTAINERS)
+    # Built here so there is one Docker client per process and one holder of the slot. No
+    # connection is attempted yet; the runner connects on first use.
+    ctx[RUNNER_KEY] = DockerRunner(settings, redactor_of(ctx), container_slot_of(ctx))
 
     # The dispatcher lives inside this process rather than in a container of its own: one
     # worker is all a 1 GB host affords, and a second service for a one-second poll would cost
@@ -200,6 +215,12 @@ async def startup(ctx: WorkerCtx) -> None:
     ctx[HEARTBEAT_TASK_KEY] = asyncio.create_task(
         run_heartbeat(database_of(ctx), dispatcher, HEARTBEAT_INTERVAL_SECONDS),
         name="prguard-heartbeat",
+    )
+    # Sweeping starts immediately rather than after the first interval. Startup is the moment
+    # just after a crash: whatever the killed process left behind is there now, and nothing is
+    # running that could still own it.
+    ctx[JANITOR_TASK_KEY] = asyncio.create_task(
+        run_janitor(settings, runner_of(ctx)), name="prguard-janitor"
     )
 
     logger.info(
@@ -219,8 +240,13 @@ async def shutdown(ctx: WorkerCtx) -> None:
     called, so disposing the pool here cannot pull the connection out from under it.
     """
     # Background tasks first, engine last. Both of them hold sessions from this pool.
+    await _stop(ctx.get(JANITOR_TASK_KEY), "the janitor")
     await _stop(ctx.get(HEARTBEAT_TASK_KEY), "the heartbeat")
     await _stop(ctx.get(DISPATCHER_TASK_KEY), "the dispatcher")
+
+    runner = ctx.get(RUNNER_KEY)
+    if isinstance(runner, DockerRunner):
+        await runner.aclose()
 
     database = ctx.get(DATABASE_KEY)
     if isinstance(database, Database):

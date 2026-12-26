@@ -16,8 +16,10 @@ import asyncio
 import contextlib
 import dataclasses
 import logging
+import re
 import time
 from collections.abc import Iterator, Mapping
+from datetime import UTC, datetime
 from typing import Any, Final
 
 import docker
@@ -393,3 +395,70 @@ class DockerRunner:
                 "a sandbox container could not be removed",
                 extra={"phase": spec.phase.value, "job_id": spec.job_id},
             )
+
+    # -------------------------------------------------------------------- the sweep ---
+
+    async def remove_stale_containers(self, *, running_grace_seconds: float) -> int:
+        """Remove our leftovers, and only ours.
+
+        The `finally` in `run` covers everything except the case it cannot: a killed process
+        runs no `finally`, and a worker that was `SIGKILL`ed mid-run leaves a container holding
+        the memory the next job needs.
+
+        Selected by label, never by age or image alone. A sweep that removed "old containers"
+        or "containers from this image" is how a janitor eventually removes something it did
+        not create -- including, on a developer's machine, something they were using.
+
+        A running container younger than the grace period is left alone: it may well belong to
+        this process. Past it, no live job can still own one, because the job deadline is
+        shorter.
+        """
+        client = await self.client()
+        try:
+            containers = await asyncio.to_thread(
+                client.containers.list,
+                all=True,
+                filters={"label": f"{OWNER_LABEL}={LABEL_NAMESPACE}"},
+            )
+        except (APIError, DockerException) as error:
+            raise DockerUnavailableError("the container list could not be read") from error
+
+        removed = 0
+        for container in containers:
+            if not await self._is_stale(container, running_grace_seconds):
+                continue
+            with contextlib.suppress(NotFound, APIError, DockerException):
+                await asyncio.to_thread(container.remove, force=True, v=True)
+                removed += 1
+                logger.info(
+                    "a stale sandbox container was removed",
+                    extra={
+                        "container": container.id[:12],
+                        "job_id": container.labels.get(JOB_LABEL),
+                        "phase": container.labels.get(PHASE_LABEL),
+                    },
+                )
+        return removed
+
+    @staticmethod
+    async def _is_stale(container: Any, running_grace_seconds: float) -> bool:
+        """A stopped container always, a running one only once nothing could still own it."""
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(container.reload)
+        state = container.attrs.get("State", {})
+        if state.get("Running") is not True:
+            return True
+
+        started = state.get("StartedAt")
+        if not isinstance(started, str) or not started:
+            # No start time to judge by. Left alone, because the cost of removing a container
+            # that is still working is higher than the cost of leaving one behind.
+            return False
+        try:
+            # Docker's timestamps carry nanoseconds, which `fromisoformat` will not read.
+            began = datetime.fromisoformat(re.sub(r"\.(\d{6})\d+", r".\1", started))
+        except ValueError:
+            return False
+        if began.tzinfo is None:
+            began = began.replace(tzinfo=UTC)
+        return (datetime.now(UTC) - began).total_seconds() > running_grace_seconds
