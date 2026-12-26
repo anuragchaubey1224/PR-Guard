@@ -17,6 +17,7 @@ import asyncio
 import os
 import pathlib
 from collections.abc import AsyncIterator
+from uuid import uuid4
 
 import pytest
 import pytest_asyncio
@@ -24,6 +25,8 @@ from alembic import command
 from alembic.config import Config
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
+from sqlalchemy import text
+from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
 from sqlalchemy.pool import NullPool
@@ -59,20 +62,50 @@ def redis_url() -> str:
     return os.environ.get("PRGUARD_TEST_REDIS_URL", DEFAULT_REDIS_URL)
 
 
-def _upgrade_to_head(url: str) -> None:
-    """Bring the test database to the current schema using the real migrations.
-
-    Migrations rather than `create_all`, because a schema the migrations cannot produce is
-    a schema production will never have.
-    """
+def alembic_config(url: str) -> Config:
+    """The project's own Alembic configuration, pointed at a given database."""
     config = Config(str(PROJECT_ROOT / "alembic.ini"))
     config.set_main_option("script_location", str(PROJECT_ROOT / "alembic"))
     config.set_main_option("sqlalchemy.url", url)
-    command.upgrade(config, "head")
+    return config
+
+
+def upgrade_to_head(url: str) -> None:
+    """Bring a database to the current schema using the real migrations.
+
+    Migrations rather than `create_all`, because a schema the migrations cannot produce is
+    a schema production will never have.
+
+    Synchronous on purpose: Alembic's env.py drives its own event loop, so callers inside a
+    running loop hand this to a thread.
+    """
+    command.upgrade(alembic_config(url), "head")
+
+
+def downgrade_to_base(url: str) -> None:
+    """Unwind every revision, which is only safe on a database nothing else is using."""
+    command.downgrade(alembic_config(url), "base")
 
 
 @pytest_asyncio.fixture(scope="session", loop_scope="session")
-async def engine(database_url: str) -> AsyncIterator[AsyncEngine]:
+async def postgres_available(database_url: str) -> None:
+    """Skip the tier once, up front, if the server is not there.
+
+    Its own fixture so that everything needing PostgreSQL depends on it -- a fixture that
+    connects without this check reports a connection error instead of an actionable skip.
+    """
+    probe = create_async_engine(database_url, poolclass=NullPool)
+    try:
+        async with probe.connect():
+            pass
+    except (OSError, DBAPIError):
+        pytest.skip(SERVICES_MISSING.format(url=database_url), allow_module_level=True)
+    finally:
+        await probe.dispose()
+
+
+@pytest_asyncio.fixture(scope="session", loop_scope="session")
+async def engine(database_url: str, postgres_available: None) -> AsyncIterator[AsyncEngine]:
     """One engine for the test session, with the schema migrated to head.
 
     `NullPool` because these tests open and discard connections freely and the server is
@@ -80,16 +113,9 @@ async def engine(database_url: str) -> AsyncIterator[AsyncEngine]:
     compete with the per-test connections for it.
     """
     created = create_async_engine(database_url, poolclass=NullPool)
-    try:
-        async with created.connect():
-            pass
-    except (OSError, DBAPIError):
-        await created.dispose()
-        pytest.skip(SERVICES_MISSING.format(url=database_url), allow_module_level=True)
-
     # Alembic's env.py drives its own event loop, so it runs in a thread rather than inside
     # this one.
-    await asyncio.to_thread(_upgrade_to_head, database_url)
+    await asyncio.to_thread(upgrade_to_head, database_url)
     try:
         yield created
     finally:
@@ -114,6 +140,32 @@ async def db_session(engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
             await session.close()
             if transaction.is_active:
                 await transaction.rollback()
+
+
+@pytest_asyncio.fixture(loop_scope="session")
+async def throwaway_database(database_url: str, postgres_available: None) -> AsyncIterator[str]:
+    """A fresh, empty database of its own, dropped when the test ends.
+
+    `downgrade base` removes every table, so a test that exercises it cannot run against the
+    database the rest of the suite is using. The name is generated here rather than taken
+    from any input, and `CREATE DATABASE` cannot run inside a transaction, hence AUTOCOMMIT.
+    """
+    name = f"prguard_throwaway_{uuid4().hex[:12]}"
+    admin = create_async_engine(database_url, poolclass=NullPool, isolation_level="AUTOCOMMIT")
+    try:
+        async with admin.connect() as connection:
+            await connection.execute(text(f'CREATE DATABASE "{name}"'))
+        try:
+            # `str(URL)` masks the password as `***`, which is right for logs and wrong
+            # for a connection string.
+            yield make_url(database_url).set(database=name).render_as_string(hide_password=False)
+        finally:
+            async with admin.connect() as connection:
+                # FORCE closes whatever is still attached; without it a leaked connection
+                # leaves the database behind for the next run to collide with.
+                await connection.execute(text(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)'))
+    finally:
+        await admin.dispose()
 
 
 @pytest_asyncio.fixture(loop_scope="session")
