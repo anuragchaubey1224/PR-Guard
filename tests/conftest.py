@@ -29,8 +29,15 @@ from redis.exceptions import RedisError
 from sqlalchemy import text
 from sqlalchemy.engine import make_url
 from sqlalchemy.exc import DBAPIError
-from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
+from sqlalchemy.ext.asyncio import (
+    AsyncEngine,
+    AsyncSession,
+    async_sessionmaker,
+    create_async_engine,
+)
 from sqlalchemy.pool import NullPool
+
+from app.db.session import Database
 
 PROJECT_ROOT = pathlib.Path(__file__).parents[1]
 
@@ -156,6 +163,20 @@ async def db_session(engine: AsyncEngine) -> AsyncIterator[AsyncSession]:
             await session.close()
             if transaction.is_active:
                 await transaction.rollback()
+
+
+@pytest.fixture
+def database(engine: AsyncEngine) -> Database:
+    """A `Database` over the test engine, for code that owns its own transactions.
+
+    Built directly rather than through `Database.create`, which would need a full `Settings`
+    and would open a second pool against the server's 20-connection ceiling. Tests using
+    this commit for real and are responsible for their own cleanup.
+    """
+    return Database(
+        engine=engine,
+        sessionmaker=async_sessionmaker(engine, expire_on_commit=False),
+    )
 
 
 @pytest_asyncio.fixture(loop_scope="session")

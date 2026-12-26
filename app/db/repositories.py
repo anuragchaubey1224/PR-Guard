@@ -29,7 +29,7 @@ from datetime import datetime, timedelta
 from typing import Final
 from uuid import UUID
 
-from sqlalchemy import Interval, func, literal, select, update
+from sqlalchemy import Interval, delete, func, literal, select, update
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -42,7 +42,7 @@ from app.core.enums import (
 )
 from app.core.exceptions import FailureClass, IllegalStateTransitionError
 from app.core.redaction import Redactor
-from app.db.models import AuditEvent, OutboxEvent, PRJob
+from app.db.models import AuditEvent, OutboxEvent, PRJob, SandboxRun
 
 OUTBOX_BACKOFF_BASE_SECONDS: Final = 1.0
 """First retry delay. The cap is configurable; this is the shape of the curve."""
@@ -89,9 +89,9 @@ class ClaimedEvent:
     attempts: int
 
 
-def _interval(seconds: float) -> object:
+def _interval(span: timedelta) -> object:
     """A bound INTERVAL, so arithmetic happens in the database's clock."""
-    return literal(timedelta(seconds=seconds), Interval)
+    return literal(span, Interval)
 
 
 def backoff_seconds(
@@ -389,7 +389,7 @@ async def claim_outbox_events(
         .where(OutboxEvent.id.in_(due))
         .values(
             attempts=OutboxEvent.attempts + 1,
-            next_attempt_at=func.now() + _interval(lease_seconds),
+            next_attempt_at=func.now() + _interval(timedelta(seconds=lease_seconds)),
         )
         .returning(OutboxEvent.id, OutboxEvent.job_id, OutboxEvent.attempts)
         .execution_options(synchronize_session=False)
@@ -435,7 +435,7 @@ async def mark_outbox_failed(
         values["state"] = OutboxState.DEAD_LETTER
     else:
         values["next_attempt_at"] = func.now() + _interval(
-            backoff_seconds(attempts, cap=backoff_cap_seconds)
+            timedelta(seconds=backoff_seconds(attempts, cap=backoff_cap_seconds))
         )
     await session.execute(
         update(OutboxEvent)
@@ -444,3 +444,79 @@ async def mark_outbox_failed(
         .execution_options(synchronize_session=False)
     )
     return OutboxState.DEAD_LETTER if exhausted else OutboxState.PENDING
+
+
+# ------------------------------------------------------------------- retention ---
+#
+# Each of these deletes one bounded batch and, like everything else here, commits nothing.
+# The loop and its per-batch transactions belong to `app.db.retention`, because a janitor
+# that holds one transaction over months of rows is how a 1 GB host runs out of disk to
+# write its WAL to.
+
+
+async def delete_expired_audit_events(
+    session: AsyncSession, *, older_than_days: int, limit: int
+) -> int:
+    """Remove up to `limit` audit rows past their retention, oldest first."""
+    doomed = (
+        select(AuditEvent.id)
+        .where(AuditEvent.created_at < func.now() - _interval(timedelta(days=older_than_days)))
+        .order_by(AuditEvent.created_at)
+        .limit(limit)
+    )
+    result = await session.execute(
+        delete(AuditEvent)
+        .where(AuditEvent.id.in_(doomed))
+        .returning(AuditEvent.id)
+        .execution_options(synchronize_session=False)
+    )
+    return len(result.all())
+
+
+async def delete_expired_sandbox_runs(
+    session: AsyncSession, *, older_than_days: int, limit: int
+) -> int:
+    """Remove up to `limit` sandbox rows past their retention, oldest first.
+
+    These share the audit retention rather than the job's: each carries a tail of container
+    output, and four containers per job at that size is the one row here that grows disk.
+    """
+    doomed = (
+        select(SandboxRun.id)
+        .where(SandboxRun.created_at < func.now() - _interval(timedelta(days=older_than_days)))
+        .order_by(SandboxRun.created_at)
+        .limit(limit)
+    )
+    result = await session.execute(
+        delete(SandboxRun)
+        .where(SandboxRun.id.in_(doomed))
+        .returning(SandboxRun.id)
+        .execution_options(synchronize_session=False)
+    )
+    return len(result.all())
+
+
+async def delete_expired_jobs(session: AsyncSession, *, older_than_days: int, limit: int) -> int:
+    """Remove up to `limit` finished jobs past their retention, and everything under them.
+
+    Only finished jobs. A job still in flight after the retention window is a bug worth
+    seeing, and deleting it would destroy the evidence while a worker may still be holding
+    its id. Children go with it through the schema's cascades, so the report, the attempts
+    and the remaining audit rows need no separate sweep.
+    """
+    doomed = (
+        select(PRJob.id)
+        .where(
+            PRJob.created_at < func.now() - _interval(timedelta(days=older_than_days)),
+            PRJob.state.in_(TERMINAL_JOB_STATES),
+        )
+        .order_by(PRJob.created_at)
+        .limit(limit)
+    )
+    result = await session.execute(
+        delete(PRJob)
+        .where(PRJob.id.in_(doomed))
+        .returning(PRJob.id)
+        .execution_options(synchronize_session=False)
+    )
+    return len(result.all())
