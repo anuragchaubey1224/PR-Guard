@@ -27,6 +27,7 @@ from typing import Annotated, Self
 from pydantic import Field, SecretStr, ValidationError, field_validator, model_validator
 from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
+from app.core.enums import MAX_PATCH_ATTEMPTS
 from app.core.exceptions import ConfigurationError
 
 ENV_FILE = ".env"
@@ -135,9 +136,8 @@ class Settings(BaseSettings):
     captured_output_max_lines: PositiveInt = 2_000
 
     # ------------------------------------------------------------- patch policy ---
-    # Three is the architectural maximum from the agent workflow, not a tuning knob:
-    # the graph's attempt accounting and the report wording both assume it.
-    max_patch_attempts: Annotated[int, Field(ge=1, le=3)] = 3
+    # The ceiling is architectural, not a tuning knob; see app.core.enums.
+    max_patch_attempts: Annotated[int, Field(ge=1, le=MAX_PATCH_ATTEMPTS)] = MAX_PATCH_ATTEMPTS
     diff_max_files: PositiveInt = 20
     diff_max_hunks: PositiveInt = 200
     diff_max_bytes: PositiveInt = 65_536
