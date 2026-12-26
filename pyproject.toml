@@ -45,6 +45,11 @@ dev = [
     "pytest-asyncio>=1.0",
     "ruff>=0.17",
     "mypy>=2.0",
+    # The deployment files are YAML, and the tests that guard them parse rather than
+    # pattern-match. A regular expression over YAML would pass on a file that put the Docker
+    # socket in the API, which is the one thing those tests exist to catch.
+    "pyyaml>=6.0",
+    "types-pyyaml>=6.0",
 ]
 
 # PRGuard is an application, not a library: nothing is built or installed from

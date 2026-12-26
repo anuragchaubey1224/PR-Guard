@@ -198,11 +198,13 @@ def compose() -> dict[str, Any]:
     service holds which mount, and which holds a port. A regular expression over YAML would
     pass on a file that put the Docker socket in the API.
     """
-    return yaml.safe_load(COMPOSE.read_text())
+    parsed: dict[str, Any] = yaml.safe_load(COMPOSE.read_text())
+    return parsed
 
 
 def services() -> dict[str, dict[str, Any]]:
-    return compose()["services"]
+    found: dict[str, dict[str, Any]] = compose()["services"]
+    return found
 
 
 class TestOnlyTheEdgeIsReachable:
