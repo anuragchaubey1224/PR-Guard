@@ -13,13 +13,19 @@ The policy itself is the capacity plan's: audit and sandbox output rows live 30 
 finished job and everything under it lives 180 days.
 """
 
+import asyncio
 import dataclasses
+import logging
 from typing import Final, Protocol
 
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.core.config import get_settings
+from app.core.logging import configure_logging
 from app.db import repositories
 from app.db.session import Database
+
+logger = logging.getLogger(__name__)
 
 BATCH_SIZE: Final = 1000
 """Rows per transaction. Small enough that a sweep never becomes the slowest query."""
@@ -109,3 +115,48 @@ async def purge_expired(
         jobs=jobs,
         reached_batch_limit=audit_capped or sandbox_capped or jobs_capped,
     )
+
+
+async def _purge_once() -> PurgeCounts:
+    """One pass, with its own engine, from configuration.
+
+    Its own engine because this runs as a separate container on a schedule, not inside a
+    service: there is no pool to borrow, and holding one open afterwards would occupy a
+    connection from a ceiling of twenty for as long as the process lived.
+    """
+    settings = get_settings()
+    configure_logging(settings.log_level, secrets=(settings.database_url,))
+    database = Database.create(settings, application_name="prguard-retention")
+    try:
+        return await purge_expired(
+            database,
+            audit_retention_days=settings.audit_retention_days,
+            report_retention_days=settings.report_retention_days,
+        )
+    finally:
+        await database.dispose()
+
+
+def main() -> None:
+    """The scheduled entry point, as `python -m app.db.retention`.
+
+    Exits non-zero when the pass hit its batch limit, because that means data past its
+    retention window is still on disk and the operator's schedule is not keeping up -- a
+    silent success there is how a 30-day policy quietly becomes a 90-day one.
+    """
+    counts = asyncio.run(_purge_once())
+    logger.info(
+        "retention pass finished",
+        extra={
+            "audit_events": counts.audit_events,
+            "sandbox_runs": counts.sandbox_runs,
+            "jobs": counts.jobs,
+            "reached_batch_limit": counts.reached_batch_limit,
+        },
+    )
+    if counts.reached_batch_limit:
+        raise SystemExit(75)  # EX_TEMPFAIL: run it again sooner, or raise the batch size.
+
+
+if __name__ == "__main__":
+    main()

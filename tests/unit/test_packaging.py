@@ -334,3 +334,156 @@ class TestLogsCannotFillTheDisk:
             options = spec.get("logging", {}).get("options", {})
             assert options.get("max-size"), f"{name} has no log size cap"
             assert options.get("max-file"), f"{name} keeps unbounded log files"
+
+
+# ----------------------------------------------------------- the host tuning ---
+
+POSTGRES_CONF = PROJECT_ROOT / "deploy" / "postgres" / "postgresql.conf"
+REDIS_CONF = PROJECT_ROOT / "deploy" / "redis" / "redis.conf"
+HOST_SCRIPT = PROJECT_ROOT / "deploy" / "host" / "prepare-host.sh"
+
+
+def postgres_settings() -> dict[str, str]:
+    """The file's settings, as a mapping, comments and blank lines dropped."""
+    values: dict[str, str] = {}
+    for line in POSTGRES_CONF.read_text().splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        if "=" in stripped:
+            name, _, value = stripped.partition("=")
+            values[name.strip()] = value.strip().strip("'")
+    return values
+
+
+def redis_directives() -> dict[str, str]:
+    values: dict[str, str] = {}
+    for line in REDIS_CONF.read_text().splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        if stripped and " " in stripped:
+            name, _, value = stripped.partition(" ")
+            values[name.strip()] = value.strip()
+    return values
+
+
+class TestPostgresIsSizedForTheHost:
+    """§4's figures, in the file the server reads.
+
+    Each is a share of a 140 MB budget on a 1 GB host. Raising any of them means taking the
+    memory from another row of that table, which is why they are asserted literally rather
+    than as "something reasonable".
+    """
+
+    @pytest.mark.parametrize(
+        ("name", "expected"),
+        [
+            ("shared_buffers", "96MB"),
+            ("work_mem", "4MB"),
+            ("maintenance_work_mem", "32MB"),
+            ("effective_cache_size", "256MB"),
+            ("max_connections", "20"),
+        ],
+    )
+    def test_the_capacity_plan_figure_is_what_is_configured(self, name: str, expected: str) -> None:
+        assert postgres_settings()[name] == expected
+
+    def test_the_connection_ceiling_matches_what_the_pool_is_sized_against(self) -> None:
+        """The pool takes no overflow and is sized against this number.
+
+        If the server allowed more, a connection leak would have room to grow and would
+        reach the host instead of failing a test. If it allowed fewer, a migration running
+        beside the API and the worker would be refused.
+        """
+        from app.core.config import Settings
+
+        settings = Settings(_env_file=None)
+        ceiling = int(postgres_settings()["max_connections"])
+        # Both services, each with a full pool. No overflow is configured, which is what
+        # makes this number an upper bound rather than an estimate.
+        in_use = settings.database_pool_size * 2
+
+        assert in_use < ceiling, "the two services together can exhaust the server"
+
+    @pytest.mark.parametrize("name", ["fsync", "synchronous_commit", "full_page_writes"])
+    def test_durability_is_not_traded_away(self, name: str) -> None:
+        """The test cluster turns these off because its data is disposable. This one must
+        not: a crash that loses the last commits leaves jobs marked running that nothing will
+        ever finish, and no amount of retrying finds them."""
+        assert postgres_settings()[name] == "on"
+
+    def test_a_transaction_cannot_be_left_open_forever(self) -> None:
+        """One idle transaction holds a connection out of a pool of twenty and blocks VACUUM
+        behind its snapshot -- on a host whose disk is a budget too."""
+        assert "idle_in_transaction_session_timeout" in postgres_settings()
+        assert "statement_timeout" in postgres_settings()
+
+
+class TestRedisHoldsAQueueAndNothingElse:
+    def test_the_memory_ceiling_is_the_budgeted_one(self) -> None:
+        assert redis_directives()["maxmemory"] == "48mb"
+
+    def test_nothing_is_ever_evicted(self) -> None:
+        """An evicted key here is a pull request that was accepted with a 202 and then never
+        reviewed -- the one failure this system is built to avoid. Refusing the write instead
+        is visible: the enqueue fails, the outbox row stays unclaimed, the next pass retries.
+        """
+        assert redis_directives()["maxmemory-policy"] == "noeviction"
+
+    def test_persistence_is_off_on_both_paths(self) -> None:
+        """A snapshot forks the process, and a fork under a write burst doubles its resident
+        memory on a host with no room for that. PostgreSQL is the durable record."""
+        text = REDIS_CONF.read_text()
+        assert 'save ""' in text
+        assert "appendonly no" in text
+
+    def test_the_destructive_commands_are_gone(self) -> None:
+        text = REDIS_CONF.read_text()
+        assert 'rename-command FLUSHALL ""' in text
+        assert 'rename-command FLUSHDB ""' in text
+
+
+class TestThePreparationScriptIsSafeToRunTwice:
+    """Idempotence is the property that matters: this is re-run after a rebuild.
+
+    A script that appended a second swapfile entry to `/etc/fstab`, or a second cron line,
+    would be correct the first time and wrong every time after.
+    """
+
+    def test_it_refuses_to_run_unchecked(self) -> None:
+        text = HOST_SCRIPT.read_text()
+        assert "set -euo pipefail" in text
+
+    def test_every_step_checks_before_it_acts(self) -> None:
+        text = HOST_SCRIPT.read_text()
+        for guard in ("swapon --show", 'grep -q "^${SWAPFILE}" /etc/fstab', "if [[ -f ${cron} ]]"):
+            assert guard in text, f"a step with no idempotence check: {guard}"
+
+    def test_the_swappiness_is_low_but_not_zero(self) -> None:
+        """Low enough to keep the working set resident, above zero so the swapfile is there
+        when the alternative is the OOM killer taking PostgreSQL."""
+        assert "vm.swappiness = 10" in HOST_SCRIPT.read_text()
+
+    def test_volumes_are_never_pruned(self) -> None:
+        """The named volumes in this deployment hold the database. `docker volume prune` on a
+        host where the stack is briefly down would delete it."""
+        text = HOST_SCRIPT.read_text()
+        assert "volume prune" not in text
+        assert "image prune" in text
+
+    def test_the_retention_pass_is_scheduled(self) -> None:
+        assert "app.db.retention" in HOST_SCRIPT.read_text()
+
+
+class TestTheRetentionPassCanBeRun:
+    def test_it_has_an_entry_point_the_schedule_names(self) -> None:
+        """The cron line runs `python -m app.db.retention`. Without a `__main__` block that
+        is a schedule which fails silently every night."""
+        import app.db.retention as retention
+
+        assert callable(retention.main)
+        assert '__name__ == "__main__"' in (PROJECT_ROOT / "app/db/retention.py").read_text()
+
+    def test_a_pass_that_could_not_finish_is_reported_as_a_failure(self) -> None:
+        """Hitting the batch limit means data past its window is still on disk. Exiting zero
+        there is how a 30-day policy quietly becomes a 90-day one."""
+        source = (PROJECT_ROOT / "app/db/retention.py").read_text()
+        assert "reached_batch_limit" in source.split("def main")[1]
+        assert "SystemExit" in source.split("def main")[1]
