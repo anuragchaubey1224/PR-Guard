@@ -252,9 +252,14 @@ def worker_settings(settings: Settings | None = None) -> dict[str, Any]:
     is allowed to reach -- ARQ must not go on retrying past it.
     """
     config = settings or get_settings()
+
+    # Imported here, not at the top. `tasks` needs the context accessors from this module, so
+    # at import time the two would be a cycle; by the time anyone builds worker arguments,
+    # both modules exist.
+    from app.worker.tasks import run_pr_job
+
     return {
-        # Registered in step 3.4, once there is a task to run.
-        "functions": (),
+        "functions": (run_pr_job,),
         "redis_settings": RedisSettings.from_dsn(config.redis_url),
         "on_startup": startup,
         "on_shutdown": shutdown,

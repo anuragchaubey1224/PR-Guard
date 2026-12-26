@@ -284,6 +284,28 @@ async def transition_job_state(
     return job
 
 
+async def mark_job_queued(session: AsyncSession, job_id: UUID) -> bool:
+    """Record that the job reached the queue, reporting whether it was still waiting to.
+
+    `ACCEPTED -> QUEUED` happens in the same transaction as the outbox event being marked
+    dispatched, because "the event is in Redis" and "the job is queued" are one fact.
+
+    A value rather than `transition_job_state`'s exception, and that is the whole reason this
+    exists. A job superseded between acceptance and dispatch is an ordinary race -- a second
+    push arrived while the first event was still in flight -- and reporting it as the fatal
+    error a lost update deserves would turn the normal case into an alert. The `WHERE` clause
+    is the same guard either way, so nothing is weakened.
+    """
+    result = await session.execute(
+        update(PRJob)
+        .where(PRJob.id == job_id, PRJob.state == JobState.ACCEPTED)
+        .values(state=JobState.QUEUED)
+        .returning(PRJob.id)
+        .execution_options(synchronize_session=False)
+    )
+    return result.scalar_one_or_none() is not None
+
+
 async def _raise_transition_conflict(
     session: AsyncSession,
     job_id: UUID,

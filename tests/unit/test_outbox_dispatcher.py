@@ -70,7 +70,14 @@ def an_event(attempts: int = 0, job_id: UUID | None = None) -> ClaimedEvent:
 @pytest.fixture
 def repo_stub(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     """Stand in for the four repository calls, recording what each was asked to do."""
-    recorded: dict[str, Any] = {"claimed": [], "dispatched": [], "failed": [], "next_state": None}
+    recorded: dict[str, Any] = {
+        "claimed": [],
+        "dispatched": [],
+        "failed": [],
+        "queued": [],
+        "next_state": None,
+        "still_waiting": True,
+    }
 
     async def claim(_session: object, *, limit: int, lease_seconds: float) -> list[ClaimedEvent]:
         recorded["limit"] = limit
@@ -86,7 +93,13 @@ def repo_stub(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
         state: OutboxState = recorded["next_state"] or OutboxState.PENDING
         return state
 
+    async def queued(_session: object, job_id: UUID) -> bool:
+        recorded["queued"].append(job_id)
+        waiting: bool = recorded["still_waiting"]
+        return waiting
+
     monkeypatch.setattr(repositories, "claim_outbox_events", claim)
+    monkeypatch.setattr(repositories, "mark_job_queued", queued)
     monkeypatch.setattr(repositories, "mark_outbox_dispatched", dispatched)
     monkeypatch.setattr(repositories, "mark_outbox_failed", failed)
     return recorded
@@ -289,3 +302,39 @@ class TestTheLoop:
         calls = await self._run_passes(monkeypatch, [DispatchOutcome()], interval=30.0)
 
         assert calls == 1
+
+
+class TestTheJobIsMarkedQueued:
+    async def test_a_dispatched_event_also_queues_its_job(self, repo_stub: dict[str, Any]) -> None:
+        # "The event is in Redis" and "the job is queued" are one fact, so they are one
+        # transaction. The task's own guard expects to find the job in `queued`.
+        event = an_event()
+        repo_stub["claimed"] = [event]
+
+        await dispatch_once(FakeDatabase(), FakeQueue(), settings())  # type: ignore[arg-type]
+
+        assert repo_stub["queued"] == [event.job_id]
+
+    async def test_a_job_that_moved_on_is_not_an_error(self, repo_stub: dict[str, Any]) -> None:
+        """An ordinary race, not a lost update.
+
+        A second push can supersede this revision while its event is still in flight. The
+        dispatch still counts as done -- the task it enqueued will see the terminal state and
+        do nothing.
+        """
+        event = an_event()
+        repo_stub["claimed"] = [event]
+        repo_stub["still_waiting"] = False
+
+        outcome = await dispatch_once(FakeDatabase(), FakeQueue(), settings())  # type: ignore[arg-type]
+
+        assert outcome == DispatchOutcome(claimed=1, dispatched=1)
+
+    async def test_a_failed_enqueue_does_not_queue_the_job(self, repo_stub: dict[str, Any]) -> None:
+        event = an_event()
+        repo_stub["claimed"] = [event]
+        queue = FakeQueue(fail_for={str(event.job_id)})
+
+        await dispatch_once(FakeDatabase(), queue, settings())  # type: ignore[arg-type]
+
+        assert repo_stub["queued"] == []

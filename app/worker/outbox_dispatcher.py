@@ -69,9 +69,19 @@ class DispatchOutcome:
         return self.claimed < CLAIM_BATCH
 
 
-async def _record_dispatched(database: Database, event_id: UUID) -> None:
+async def _record_dispatched(database: Database, event_id: UUID, job_id: UUID) -> None:
+    """One transaction for both halves of the same fact: the event went out, the job is queued.
+
+    `mark_job_queued` may report that the job had already moved on. That is an ordinary race
+    -- a second push superseded this revision while its event was in flight -- and the task
+    this enqueued will see the terminal state and do nothing.
+    """
     async with database.transaction() as session:
         await repo.mark_outbox_dispatched(session, event_id)
+        still_waiting = await repo.mark_job_queued(session, job_id)
+
+    if not still_waiting:
+        logger.info("dispatched a job that had already moved on", extra={"job_id": str(job_id)})
 
 
 async def dispatch_once(database: Database, queue: JobQueue, settings: Settings) -> DispatchOutcome:
@@ -140,7 +150,7 @@ async def dispatch_once(database: Database, queue: JobQueue, settings: Settings)
                     },
                 )
         else:
-            await _record_dispatched(database, event.event_id)
+            await _record_dispatched(database, event.event_id, event.job_id)
             dispatched += 1
             logger.info("job dispatched", extra={"job_id": str(event.job_id)})
 
