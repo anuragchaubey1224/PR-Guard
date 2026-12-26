@@ -11,7 +11,9 @@ Every value is persisted, so renaming one is a migration rather than a refactor.
 where its retry and attempt flags are derived.
 """
 
+from collections.abc import Mapping
 from enum import StrEnum, unique
+from types import MappingProxyType
 from typing import Final
 
 MAX_PATCH_ATTEMPTS: Final = 3
@@ -67,6 +69,60 @@ TERMINAL_JOB_STATES: frozenset[JobState] = frozenset(
     }
 )
 """States from which a job never moves again."""
+
+
+_ESCAPE_TRANSITIONS: frozenset[JobState] = frozenset(
+    {
+        JobState.SUPERSEDED,
+        JobState.DEADLINE_EXCEEDED,
+        JobState.FAILED_INFRA,
+        JobState.DEAD_LETTER,
+    }
+)
+"""Reachable from every non-terminal state.
+
+A newer revision can arrive, the global deadline can elapse, infrastructure can fail and
+retries can be exhausted at any point, so these are listed once rather than repeated on
+every row of the progression below -- which is also what stops the table from acquiring a
+hole as states are added.
+"""
+
+_FORWARD_TRANSITIONS: dict[JobState, frozenset[JobState]] = {
+    JobState.ACCEPTED: frozenset({JobState.QUEUED, JobState.SKIPPED_FORK, JobState.SKIPPED_POLICY}),
+    JobState.QUEUED: frozenset({JobState.RUNNING}),
+    # A report can be published without agent review when the run is degraded.
+    JobState.RUNNING: frozenset(
+        {
+            JobState.REVIEWING,
+            JobState.REPAIRING,
+            JobState.PUBLISHING,
+            JobState.SKIPPED_POLICY,
+        }
+    ),
+    JobState.REVIEWING: frozenset({JobState.REPAIRING, JobState.PUBLISHING}),
+    JobState.REPAIRING: frozenset({JobState.REVIEWING, JobState.PUBLISHING}),
+    # The outcome is decided once the comment is on the pull request.
+    JobState.PUBLISHING: frozenset(
+        {JobState.SUCCEEDED, JobState.FAILED_TESTS, JobState.FAILED_UNVERIFIED}
+    ),
+}
+
+ALLOWED_JOB_TRANSITIONS: Mapping[JobState, frozenset[JobState]] = MappingProxyType(
+    {
+        state: (
+            frozenset()
+            if state in TERMINAL_JOB_STATES
+            else _FORWARD_TRANSITIONS.get(state, frozenset()) | _ESCAPE_TRANSITIONS
+        )
+        for state in JobState
+    }
+)
+"""The durable state machine, as data.
+
+The persistence layer refuses any move not listed here, which is what makes a lost update
+or an out-of-order worker visible instead of silent. Terminal states map to an empty set:
+a redelivered webhook must never restart a finished job.
+"""
 
 
 @unique

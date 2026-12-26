@@ -257,3 +257,13 @@ class ConfigurationError(FatalError):
 
 class AuthenticationError(FatalError):
     """Credentials were rejected. Retrying with the same credentials cannot succeed."""
+
+
+class IllegalStateTransitionError(FatalError):
+    """A job was asked to move somewhere its state machine does not allow.
+
+    Fatal rather than a policy rejection: nothing about the pull request caused it. Either
+    the code attempted a move that is not in `ALLOWED_JOB_TRANSITIONS`, or another process
+    had already moved the job, which means a lost update. Both are bugs, and both are worth
+    failing loudly over.
+    """

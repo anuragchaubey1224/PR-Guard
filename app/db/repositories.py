@@ -5,4 +5,442 @@ nodes. Provides atomic job-plus-outbox creation, delivery-id lookup, guarded job
 transitions that raise on an illegal move, supersession of open jobs for a pull request,
 audit append, and outbox claim and dispatch marking using SELECT ... FOR UPDATE SKIP
 LOCKED with per-event backoff.
+
+**Nothing here commits.** Every function takes a session and participates in whatever
+transaction the caller opened, which is what makes `create_job_with_outbox` atomic: the job
+row and its outbox row are written in one unit of work, so a failure to insert the event
+takes the job with it and the webhook is free to be redelivered. A repository that committed
+on its own behalf would silently break that guarantee.
+
+Time comes from the database (`now()`), not from the process, so lease and backoff
+comparisons stay consistent if the host clock drifts.
+
+Every bulk statement sets `synchronize_session=False`. These statements run over rows the
+session does not hold, and they assign `now()`, which the ORM cannot evaluate in Python; left
+to synchronize, it expires those attributes instead, and in async code the next attribute read
+becomes blocking I/O from a context that cannot await it. Writes here are therefore
+write-through: an entity loaded before one of these calls is stale, and a function that must
+return fresh state re-reads it with `populate_existing=True`.
 """
+
+import dataclasses
+from collections.abc import Mapping, Sequence
+from datetime import datetime, timedelta
+from typing import Final
+from uuid import UUID
+
+from sqlalchemy import Interval, func, literal, select, update
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.core.enums import (
+    ALLOWED_JOB_TRANSITIONS,
+    TERMINAL_JOB_STATES,
+    JobState,
+    OutboxState,
+    SkipReason,
+)
+from app.core.exceptions import FailureClass, IllegalStateTransitionError
+from app.core.redaction import Redactor
+from app.db.models import AuditEvent, OutboxEvent, PRJob
+
+OUTBOX_BACKOFF_BASE_SECONDS: Final = 1.0
+"""First retry delay. The cap is configurable; this is the shape of the curve."""
+
+_MAX_BACKOFF_DOUBLINGS: Final = 32
+"""Bounds the exponent so a long-dead event cannot ask for 2**attempts seconds."""
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class NewJob:
+    """The delivery facts a job row is built from, as parsed from a webhook."""
+
+    delivery_id: str
+    event: str
+    action: str
+    repository_full_name: str
+    repository_id: int
+    pr_number: int
+    head_sha: str
+    base_sha: str
+    head_repository_id: int | None = None
+    is_fork: bool = False
+    is_draft: bool = False
+    author_login: str | None = None
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class JobCreation:
+    """A created job, or the one that already owned this delivery id.
+
+    `created` is False for a redelivery, which the caller answers without queueing work.
+    """
+
+    job: PRJob
+    created: bool
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class ClaimedEvent:
+    """One outbox event leased to this dispatcher."""
+
+    event_id: UUID
+    job_id: UUID
+    attempts: int
+
+
+def _interval(seconds: float) -> object:
+    """A bound INTERVAL, so arithmetic happens in the database's clock."""
+    return literal(timedelta(seconds=seconds), Interval)
+
+
+def backoff_seconds(
+    attempts: int, *, cap: float, base: float = OUTBOX_BACKOFF_BASE_SECONDS
+) -> float:
+    """Exponential backoff for an event that has been attempted `attempts` times.
+
+    Deliberately without jitter: jitter exists to spread a herd of independent clients, and
+    the outbox is drained by one dispatcher per process on a single host. Determinism is
+    worth more here, because it is testable.
+    """
+    if attempts < 1:
+        return base
+    return min(cap, base * 2 ** min(attempts - 1, _MAX_BACKOFF_DOUBLINGS))
+
+
+def _job_values(new_job: NewJob) -> dict[str, object]:
+    return {
+        "delivery_id": new_job.delivery_id,
+        "event": new_job.event,
+        "action": new_job.action,
+        "repository_full_name": new_job.repository_full_name,
+        "repository_id": new_job.repository_id,
+        "pr_number": new_job.pr_number,
+        "head_sha": new_job.head_sha,
+        "base_sha": new_job.base_sha,
+        "head_repository_id": new_job.head_repository_id,
+        "is_fork": new_job.is_fork,
+        "is_draft": new_job.is_draft,
+        "author_login": new_job.author_login,
+    }
+
+
+async def _insert_job(
+    session: AsyncSession,
+    new_job: NewJob,
+    *,
+    state: JobState,
+    skip_reason: SkipReason | None = None,
+) -> UUID | None:
+    """Insert a job, or return None if its delivery id is already taken.
+
+    `ON CONFLICT DO NOTHING` rather than a look-before-insert: two deliveries of the same
+    event can race, and a check followed by an insert has a window between them where both
+    callers believe they are first.
+    """
+    values = _job_values(new_job) | {"state": state, "skip_reason": skip_reason}
+    if state in TERMINAL_JOB_STATES:
+        values["finished_at"] = func.now()
+    statement = (
+        insert(PRJob)
+        .values(**values)
+        .on_conflict_do_nothing(index_elements=["delivery_id"])
+        .returning(PRJob.id)
+    )
+    result = await session.execute(statement)
+    return result.scalar_one_or_none()
+
+
+async def _existing_delivery(session: AsyncSession, delivery_id: str) -> PRJob:
+    job = await get_job_by_delivery_id(session, delivery_id)
+    if job is None:  # pragma: no cover - the conflict proves the row is committed
+        raise IllegalStateTransitionError(
+            "delivery id conflicted but no job row was found",
+            delivery_id=delivery_id,
+        )
+    return job
+
+
+async def create_job_with_outbox(session: AsyncSession, new_job: NewJob) -> JobCreation:
+    """Record an accepted delivery and the event that will queue it, atomically.
+
+    Both rows are written in the caller's transaction. If the outbox insert fails, the job
+    row goes with it, so there is no accepted-but-never-queued job and GitHub's redelivery
+    can be treated as a fresh one.
+    """
+    job_id = await _insert_job(session, new_job, state=JobState.ACCEPTED)
+    if job_id is None:
+        return JobCreation(
+            job=await _existing_delivery(session, new_job.delivery_id), created=False
+        )
+
+    await session.execute(
+        insert(OutboxEvent)
+        .values(job_id=job_id, state=OutboxState.PENDING, attempts=0)
+        .on_conflict_do_nothing(index_elements=["job_id"])
+    )
+    job = await session.get(PRJob, job_id)
+    assert job is not None  # noqa: S101 - just inserted in this transaction
+    return JobCreation(job=job, created=True)
+
+
+async def create_skipped_job(
+    session: AsyncSession, new_job: NewJob, *, reason: SkipReason
+) -> JobCreation:
+    """Record a delivery that will never be executed, with no outbox event.
+
+    A skipped job still gets a row, because "we saw this and chose not to spend anything on
+    it" is the answer to a later question. Writing no event is what keeps it free.
+    """
+    state = JobState.SKIPPED_FORK if reason is SkipReason.FORK else JobState.SKIPPED_POLICY
+    job_id = await _insert_job(session, new_job, state=state, skip_reason=reason)
+    if job_id is None:
+        return JobCreation(
+            job=await _existing_delivery(session, new_job.delivery_id), created=False
+        )
+    job = await session.get(PRJob, job_id)
+    assert job is not None  # noqa: S101 - just inserted in this transaction
+    return JobCreation(job=job, created=True)
+
+
+async def get_job_by_delivery_id(session: AsyncSession, delivery_id: str) -> PRJob | None:
+    """The job owning a delivery id, which is the idempotency lookup."""
+    result = await session.execute(select(PRJob).where(PRJob.delivery_id == delivery_id))
+    return result.scalar_one_or_none()
+
+
+async def get_job(session: AsyncSession, job_id: UUID) -> PRJob | None:
+    return await session.get(PRJob, job_id)
+
+
+async def transition_job_state(
+    session: AsyncSession,
+    job_id: UUID,
+    *,
+    expected: JobState | Sequence[JobState],
+    target: JobState,
+    failure_class: FailureClass | None = None,
+    skip_reason: SkipReason | None = None,
+    error_message: str | None = None,
+    deadline_at: datetime | None = None,
+) -> PRJob:
+    """Move a job to `target`, but only from a state the machine allows.
+
+    Two separate guards, because they catch different mistakes:
+
+    * The move itself is checked against `ALLOWED_JOB_TRANSITIONS` before any SQL runs, so a
+      transition the design forbids is a programming error with a clear message.
+    * The UPDATE carries `WHERE state IN (expected)`, so if another process moved the job
+      first, no row matches and the lost update is raised instead of overwritten.
+
+    Timestamps are not the caller's business: entering `RUNNING` sets `started_at` and any
+    terminal state sets `finished_at`, because "a finished job has a finish time" is an
+    invariant rather than a decision at each call site.
+    """
+    expected_states = frozenset([expected] if isinstance(expected, JobState) else expected)
+    if not expected_states:
+        raise IllegalStateTransitionError(
+            "a transition needs at least one expected state", job_id=str(job_id)
+        )
+
+    forbidden = sorted(
+        state.value for state in expected_states if target not in ALLOWED_JOB_TRANSITIONS[state]
+    )
+    if forbidden:
+        raise IllegalStateTransitionError(
+            f"the state machine does not allow a move to {target.value}",
+            job_id=str(job_id),
+            context={"target": target.value, "from": forbidden},
+        )
+
+    values: dict[str, object] = {"state": target}
+    if failure_class is not None:
+        values["failure_class"] = failure_class
+    if skip_reason is not None:
+        values["skip_reason"] = skip_reason
+    if error_message is not None:
+        values["error_message"] = error_message
+    if deadline_at is not None:
+        values["deadline_at"] = deadline_at
+    if target is JobState.RUNNING:
+        values["started_at"] = func.now()
+    if target in TERMINAL_JOB_STATES:
+        values["finished_at"] = func.now()
+    if target is JobState.SUPERSEDED:
+        values["superseded_at"] = func.now()
+
+    result = await session.execute(
+        update(PRJob)
+        .where(PRJob.id == job_id, PRJob.state.in_(expected_states))
+        .values(**values)
+        .returning(PRJob.id)
+        .execution_options(synchronize_session=False)
+    )
+    if result.scalar_one_or_none() is None:
+        await _raise_transition_conflict(session, job_id, expected_states, target)
+
+    job = await session.get(PRJob, job_id, populate_existing=True)
+    assert job is not None  # noqa: S101 - the UPDATE matched it
+    return job
+
+
+async def _raise_transition_conflict(
+    session: AsyncSession,
+    job_id: UUID,
+    expected: frozenset[JobState],
+    target: JobState,
+) -> None:
+    """Explain which of the two failures happened, rather than reporting 'no rows'."""
+    actual = await session.scalar(select(PRJob.state).where(PRJob.id == job_id))
+    if actual is None:
+        raise IllegalStateTransitionError("no such job", job_id=str(job_id))
+    raise IllegalStateTransitionError(
+        "the job was not in an expected state; another process moved it first",
+        job_id=str(job_id),
+        context={
+            "target": target.value,
+            "actual": actual.value,
+            "expected": sorted(state.value for state in expected),
+        },
+    )
+
+
+async def supersede_open_jobs(
+    session: AsyncSession,
+    *,
+    repository_full_name: str,
+    pr_number: int,
+    keep_job_id: UUID,
+) -> list[UUID]:
+    """Retire this pull request's other unfinished jobs, and report which ones.
+
+    A force-push makes earlier revisions irrelevant, and reviewing a superseded revision is
+    worse than reviewing nothing: the comment would describe code that no longer exists.
+
+    The state-machine guard is in the predicate rather than in `transition_job_state`: one
+    statement retires every sibling, and `state NOT IN (terminal)` is exactly the rule that
+    `SUPERSEDED` is reachable from any unfinished state and from no finished one.
+
+    Returns ids rather than rows: this is a write-through statement, so any entity the caller
+    already holds for one of these jobs is now stale and must be re-read.
+    """
+    result = await session.execute(
+        update(PRJob)
+        .where(
+            PRJob.repository_full_name == repository_full_name,
+            PRJob.pr_number == pr_number,
+            PRJob.id != keep_job_id,
+            PRJob.state.not_in(TERMINAL_JOB_STATES),
+        )
+        .values(state=JobState.SUPERSEDED, superseded_at=func.now(), finished_at=func.now())
+        .returning(PRJob.id)
+        .execution_options(synchronize_session=False)
+    )
+    return list(result.scalars().all())
+
+
+async def append_audit_event(
+    session: AsyncSession,
+    *,
+    job_id: UUID,
+    event_type: str,
+    payload: Mapping[str, object],
+    redactor: Redactor,
+) -> None:
+    """Append one audit record, with its payload redacted on the way in.
+
+    The redactor is a required argument rather than an optional one: the audit table is the
+    place a webhook body or a token is most likely to be written by accident, and a
+    parameter that can be omitted eventually is.
+    """
+    await session.execute(
+        insert(AuditEvent).values(
+            job_id=job_id,
+            event_type=event_type,
+            payload=redactor.mapping(payload),
+        )
+    )
+
+
+async def claim_outbox_events(
+    session: AsyncSession, *, limit: int, lease_seconds: float
+) -> list[ClaimedEvent]:
+    """Lease up to `limit` due events for dispatch.
+
+    `FOR UPDATE SKIP LOCKED` lets a second dispatcher take different rows instead of
+    blocking on the same ones. The claim pushes `next_attempt_at` forward by the lease and
+    commits with the caller's transaction, so the row is released before the enqueue is
+    attempted: holding a database lock across a Redis call would turn a slow queue into a
+    stalled database. A dispatcher that dies mid-enqueue therefore loses nothing -- the
+    lease expires and the event comes back, which is why the worker must be idempotent.
+    """
+    due = (
+        select(OutboxEvent.id)
+        .where(
+            OutboxEvent.state == OutboxState.PENDING,
+            OutboxEvent.next_attempt_at <= func.now(),
+        )
+        .order_by(OutboxEvent.next_attempt_at)
+        .limit(limit)
+        .with_for_update(skip_locked=True)
+    )
+    result = await session.execute(
+        update(OutboxEvent)
+        .where(OutboxEvent.id.in_(due))
+        .values(
+            attempts=OutboxEvent.attempts + 1,
+            next_attempt_at=func.now() + _interval(lease_seconds),
+        )
+        .returning(OutboxEvent.id, OutboxEvent.job_id, OutboxEvent.attempts)
+        .execution_options(synchronize_session=False)
+    )
+    return [
+        ClaimedEvent(event_id=row.id, job_id=row.job_id, attempts=row.attempts)
+        for row in result.all()
+    ]
+
+
+async def mark_outbox_dispatched(session: AsyncSession, event_id: UUID) -> None:
+    """Record that the job reached the queue. The event is then never claimed again."""
+    await session.execute(
+        update(OutboxEvent)
+        .where(OutboxEvent.id == event_id)
+        .values(
+            state=OutboxState.DISPATCHED,
+            dispatched_at=func.now(),
+            last_error=None,
+        )
+        .execution_options(synchronize_session=False)
+    )
+
+
+async def mark_outbox_failed(
+    session: AsyncSession,
+    event_id: UUID,
+    *,
+    attempts: int,
+    error: str,
+    max_attempts: int,
+    backoff_cap_seconds: float,
+) -> OutboxState:
+    """Schedule a retry, or dead-letter the event once its attempts are spent.
+
+    Returns the state it settled in, so the dispatcher can log and alert on the difference
+    without a second query. A dead-lettered event means an accepted job that never reached
+    the queue, which needs a human.
+    """
+    exhausted = attempts >= max_attempts
+    values: dict[str, object] = {"last_error": error}
+    if exhausted:
+        values["state"] = OutboxState.DEAD_LETTER
+    else:
+        values["next_attempt_at"] = func.now() + _interval(
+            backoff_seconds(attempts, cap=backoff_cap_seconds)
+        )
+    await session.execute(
+        update(OutboxEvent)
+        .where(OutboxEvent.id == event_id)
+        .values(**values)
+        .execution_options(synchronize_session=False)
+    )
+    return OutboxState.DEAD_LETTER if exhausted else OutboxState.PENDING
