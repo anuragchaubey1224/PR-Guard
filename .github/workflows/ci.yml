@@ -1,0 +1,59 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+# A newer push to the same branch makes the previous run's verdict irrelevant, and the
+# Actions allowance is a budget like any other.
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+# This workflow only reads the tree. Deployment needs more, and gets it in its own file.
+permissions:
+  contents: read
+
+env:
+  # Asserts on every uv invocation that uv.lock will remain unchanged, so a dependency
+  # change that was never locked fails the build instead of being silently resolved
+  # mid-job. Note this is UV_LOCKED, not UV_FROZEN: the two are mutually exclusive, and
+  # frozen means "use the lock without checking it", which is the opposite guarantee.
+  UV_LOCKED: "1"
+
+jobs:
+  check:
+    name: lint, types, unit tests
+    runs-on: ubuntu-latest
+    # One job rather than three: separate jobs would start three runners for a suite that
+    # finishes in seconds, and the steps are already reported individually.
+    timeout-minutes: 10
+
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+
+      - name: Install locked dependencies
+        # UV_LOCKED makes this fail if uv.lock has drifted from pyproject.toml, so a
+        # dependency change that was never locked cannot reach main. uv provisions
+        # Python 3.12 itself, so no separate setup-python step is needed.
+        run: uv sync
+
+      - name: Lint and formatting
+        run: make lint
+
+      - name: Types
+        run: make type
+
+      - name: Unit tests
+        # The fast tier only. The integration and docker tiers need PostgreSQL, Redis and a
+        # Docker Engine, and get their own job in Phase 1 where those services first exist.
+        run: make test
