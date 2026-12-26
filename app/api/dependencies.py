@@ -9,7 +9,7 @@ from typing import Annotated
 
 from fastapi import Depends, Request
 
-from app.core.config import Settings, get_settings
+from app.core.config import Settings
 from app.core.exceptions import ConfigurationError
 from app.core.redaction import Redactor
 from app.db.session import Database
@@ -32,6 +32,20 @@ DatabaseDep = Annotated[Database, Depends(get_database)]
 """The database, as a route annotates it."""
 
 
+def get_app_settings(request: Request) -> Settings:
+    """The settings this application was built with.
+
+    Read from the application rather than from the process-wide cache, so an app built with
+    explicit settings cannot have its routes quietly served by different ones. The factory is
+    then the single place configuration enters, and the lifespan and the routes are certain
+    to agree.
+    """
+    settings: Settings | None = getattr(request.app.state, "settings", None)
+    if settings is None:
+        raise ConfigurationError("the application was created without settings")
+    return settings
+
+
 def get_redactor(request: Request) -> Redactor:
     """The redactor configured when logging was set up.
 
@@ -44,8 +58,8 @@ def get_redactor(request: Request) -> Redactor:
     return redactor
 
 
-SettingsDep = Annotated[Settings, Depends(get_settings)]
-"""The settings, read once per process and cached."""
+SettingsDep = Annotated[Settings, Depends(get_app_settings)]
+"""The settings, as a route annotates it."""
 
 RedactorDep = Annotated[Redactor, Depends(get_redactor)]
 """The redactor, as a route annotates it."""

@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from dataclasses import dataclass
 
 from sqlalchemy import text
-from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.exc import InterfaceError, OperationalError, SQLAlchemyError
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -107,9 +107,22 @@ class Database:
 
         This is the boundary the acceptance contract depends on -- a job and its outbox
         event are committed together or not at all.
+
+        A connection-level failure is translated into the taxonomy, because what every
+        caller needs to know first is whether retrying could work. The worker reads that
+        from `InfrastructureError.retryable` and the API maps it to a 503; a raw driver
+        exception would reach both as an unclassified fault.
+
+        Only connection failures. `IntegrityError` and `ProgrammingError` are siblings of
+        `OperationalError`, not subclasses, and they report our own bugs -- a constraint we
+        violated, a statement we got wrong. Translating those would dress a defect up as a
+        retryable outage.
         """
-        async with self.sessionmaker() as session, session.begin():
-            yield session
+        try:
+            async with self.sessionmaker() as session, session.begin():
+                yield session
+        except (OperationalError, InterfaceError) as exc:
+            raise DatabaseUnavailableError("the database connection failed") from exc
 
     async def ping(self) -> None:
         """Verify the database answers, raising the taxonomy's infrastructure error.

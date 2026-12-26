@@ -21,7 +21,7 @@ from app.api.v1.routes_webhook import (
     MAX_DELIVERY_ID_LENGTH,
     router,
 )
-from app.core.config import Settings, get_settings
+from app.core.config import Settings
 from app.core.exceptions import (
     InvalidSignatureError,
     MalformedPayloadError,
@@ -74,7 +74,7 @@ def build_app(config: Settings | None = None) -> tuple[FastAPI, SpyDatabase]:
     database = SpyDatabase()
     app.state.database = database
     app.state.redactor = Redactor()
-    app.dependency_overrides[get_settings] = lambda: config or settings()
+    app.state.settings = config or settings()
     return app, database
 
 
