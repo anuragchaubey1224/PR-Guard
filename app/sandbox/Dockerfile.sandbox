@@ -1,0 +1,75 @@
+# The image that runs untrusted code, and the image that prepares its dependencies.
+#
+# Both targets share one base, pinned by digest. That sharing is not tidiness: wheels are
+# ABI-specific, and a dependency installed against one CPython build and imported by another
+# fails at import time in ways that look like the pull request's fault. Same digest, same
+# interpreter, same ABI.
+#
+# A tag would not do. `python:3.12-slim` is republished, and a sandbox whose contents change
+# under it cannot produce a result anyone can reason about: "the tests failed" has to mean the
+# tests failed, not that the base image moved. The digest is an index digest, so it still
+# resolves per architecture -- arm64 on a developer's machine, amd64 on the host.
+ARG BASE_IMAGE=python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+
+
+# --------------------------------------------------------------------------- common ---
+FROM ${BASE_IMAGE} AS common
+
+# A fixed, high, system UID. High so it collides with nothing on the host, fixed so the
+# runner can name it without asking the image, and never 0: the container drops every
+# capability, but a process that starts as root inside a user namespace it does not have is
+# one misconfiguration away from being root that matters.
+RUN groupadd --system --gid 10001 sandbox \
+ && useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent sandbox
+
+ENV PYTHONDONTWRITEBYTECODE=1 \
+    PYTHONUNBUFFERED=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    PIP_NO_CACHE_DIR=1
+
+
+# ----------------------------------------------------------------------------- deps ---
+# Used by both dependency stages: the networked download and the offline install. It keeps
+# pip, because pip is the entire reason it exists. No untrusted code runs in this image --
+# only wheels are accepted, so nothing is built and no `setup.py` is executed. pip handles
+# untrusted data here with a trusted tool, which is a different thing from running it.
+FROM common AS deps
+
+USER 10001:10001
+WORKDIR /work
+
+
+# -------------------------------------------------------------------------- sandbox ---
+# Where the pull request's tests run. Nothing in here can reach a network, and nothing in
+# here should be able to install anything even if it could.
+FROM common AS sandbox
+
+# Pinned exactly, not floated. The version of pytest is part of what makes a run
+# reproducible, and `pytest>=9` would silently change behaviour between two runs of the same
+# commit.
+RUN python -m pip install --no-cache-dir "pytest==9.2.0" \
+ # pip, setuptools and wheel are removed afterwards. The container has no network, so this
+ # changes nothing an attacker could otherwise do -- it removes the tooling that would make a
+ # future misconfiguration exploitable, and it removes `setup.py` execution as a path
+ # entirely. Keeping them would also mean a test could quietly install over `/deps`.
+ && python -m pip uninstall --yes pip setuptools wheel 2>/dev/null || true
+
+# No build toolchain is installed, and the slim base ships none. A pull request that needs a
+# C compiler to install its dependencies is refused earlier, by the wheels-only rule, rather
+# than being handed a compiler here.
+RUN set -eu; \
+    for tool in gcc cc g++ make ld; do \
+      if command -v "$tool" >/dev/null 2>&1; then \
+        echo "a build toolchain is present in the sandbox image: $tool" >&2; exit 1; \
+      fi; \
+    done
+
+# /workspace is where the clean export is mounted, read-only. /deps is the installed
+# dependency tree, also read-only. Neither is created here: a mount makes them, and creating
+# them first would leave a writable directory behind if a mount were ever omitted.
+WORKDIR /workspace
+
+USER 10001:10001
+
+# No ENTRYPOINT and no CMD. The runner states the command for every run, and an image-level
+# default is a thing to forget to override.
