@@ -161,6 +161,37 @@ class SandboxPhase(StrEnum):
 
 
 @unique
+class SuiteOutcome(StrEnum):
+    """What one pytest run in the sandbox amounted to.
+
+    Named for the suite rather than the test: `TestOutcome` is a name pytest tries to collect
+    as a test class wherever it is imported, which turns one domain enum into a warning in
+    every file that uses it.
+
+    The distinction the whole repair loop depends on is the first two against the rest: only a
+    deterministic failure is worth spending a patch attempt on. A suite that ran out of memory
+    or was killed mid-run says nothing about the code, and a model handed its output would
+    invent a reason for it.
+    """
+
+    PASSED = "passed"
+    FAILED = "failed"
+    NO_TESTS = "no_tests"
+    INFRASTRUCTURE = "infrastructure"
+    TIMED_OUT = "timed_out"
+    OUT_OF_MEMORY = "out_of_memory"
+
+    @property
+    def is_deterministic(self) -> bool:
+        """Whether the run tells you something about the code.
+
+        `NO_TESTS` counts: a suite that collects nothing collects nothing every time, and
+        reporting that honestly is more use than retrying it.
+        """
+        return self in {SuiteOutcome.PASSED, SuiteOutcome.FAILED, SuiteOutcome.NO_TESTS}
+
+
+@unique
 class AgentRole(StrEnum):
     """Which agent made a model call, for per-role token accounting."""
 
