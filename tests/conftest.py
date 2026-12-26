@@ -64,16 +64,24 @@ def _services_unavailable(url: str, detail: str = "") -> NoReturn:
     pytest.skip(message, allow_module_level=True)
 
 
-def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    """Mark everything under tests/integration as integration.
+TIER_DIRECTORIES = {"integration": "integration", "docker": "docker"}
+"""Which directory belongs to which marker. One mapping, so a new tier is one entry."""
 
-    Relying on each file to remember the marker means a forgotten one runs in the fast tier
-    and fails for everybody who has no services running.
+
+def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
+    """Mark everything under tests/integration and tests/docker by where it lives.
+
+    Relying on each file to remember its marker means a forgotten one runs in the fast tier
+    and fails for everybody with no services or no Docker.
     """
-    integration_root = PROJECT_ROOT / "tests" / "integration"
+    roots = {
+        marker: PROJECT_ROOT / "tests" / directory for marker, directory in TIER_DIRECTORIES.items()
+    }
     for item in items:
-        if integration_root in pathlib.Path(str(item.path)).parents:
-            item.add_marker(pytest.mark.integration)
+        parents = pathlib.Path(str(item.path)).parents
+        for marker, root in roots.items():
+            if root in parents:
+                item.add_marker(getattr(pytest.mark, marker))
 
 
 @pytest.fixture(scope="session")
