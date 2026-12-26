@@ -27,7 +27,9 @@ from app.core.exceptions import (
     ConfigurationError,
     GitHubRateLimitedError,
     GitHubUnavailableError,
+    PullRequestTooLargeError,
 )
+from app.core.ports import ChangedFile, PullRequestDetails
 
 logger = logging.getLogger(__name__)
 
@@ -63,6 +65,9 @@ and every retry of ours lands in the same rate-limit window: repeating at exactl
 offset turns one unlucky moment into a pattern."""
 
 RETRYABLE_STATUSES: Final = frozenset({500, 502, 503, 504})
+
+PER_PAGE: Final = 100
+"""GitHub's maximum. Fewer would mean more round trips for the same answer."""
 
 
 @dataclasses.dataclass(frozen=True, slots=True)
@@ -309,5 +314,187 @@ class GitHubClient:
 
         raise GitHubUnavailableError(
             "GitHub could not be reached",
+            context={"attempts": MAX_ATTEMPTS, "error": type(last_error).__name__},
+        )
+
+    # ----------------------------------------------------------------- pull requests ---
+
+    async def _paginate(
+        self, path: str, *, params: dict[str, Any], stop_after: int
+    ) -> list[dict[str, Any]]:
+        """Follow `Link: rel="next"` until the pages run out or enough has been collected.
+
+        `stop_after` is a hard stop rather than a slice of a full read: a pull request with
+        four hundred files would otherwise cost four round trips to learn something the first
+        page already proved.
+        """
+        collected: list[dict[str, Any]] = []
+        next_path: str | None = path
+        query: dict[str, Any] | None = {**params, "per_page": PER_PAGE}
+
+        while next_path is not None and len(collected) <= stop_after:
+            response = await self.request("GET", next_path, params=query)
+            if response.status_code == 404:
+                raise AuthenticationError(
+                    "GitHub says that resource does not exist, which it also says when the "
+                    "App may not see it",
+                    context={"path": path},
+                )
+            response.raise_for_status()
+            page = response.json()
+            if not isinstance(page, list):
+                raise GitHubUnavailableError(
+                    "GitHub returned something other than a list", context={"path": path}
+                )
+            collected.extend(page)
+            link = response.links.get("next", {}).get("url")
+            # The next URL is absolute and already carries the query, so the parameters must
+            # not be sent again -- httpx would merge them and GitHub would see a cursor twice.
+            next_path, query = (str(link), None) if link else (None, None)
+
+        return collected
+
+    async def get_pull_request(self, repository: str, number: int) -> PullRequestDetails:
+        """What GitHub says about this pull request, refused if it is too big to review.
+
+        The size check happens here because this is the cheapest moment to find out. One call
+        answers it, before a checkout is fetched, before a container starts and before a token
+        is spent on a model.
+        """
+        response = await self.request("GET", f"/repos/{repository}/pulls/{number}")
+        if response.status_code == 404:
+            # GitHub answers 404 rather than 403 for a resource the caller may not see, by
+            # design: a 403 would confirm it exists. So this is the permission signal, and
+            # for a pull request we were told about it means access was lost.
+            raise AuthenticationError(
+                "the pull request is not visible to this App",
+                context={"repository": repository, "pr_number": number},
+            )
+        response.raise_for_status()
+        body = response.json()
+
+        details = PullRequestDetails(
+            number=int(body["number"]),
+            title=str(body.get("title") or ""),
+            state=str(body.get("state") or ""),
+            draft=bool(body.get("draft", False)),
+            head_sha=str(body["head"]["sha"]),
+            base_sha=str(body["base"]["sha"]),
+            changed_files=int(body.get("changed_files") or 0),
+            additions=int(body.get("additions") or 0),
+            deletions=int(body.get("deletions") or 0),
+        )
+
+        limit = self._settings.diff_max_files
+        if details.changed_files > limit:
+            raise PullRequestTooLargeError(
+                "the pull request changes more files than the review cap allows",
+                context={
+                    "repository": repository,
+                    "pr_number": number,
+                    "changed_files": details.changed_files,
+                    "limit": limit,
+                },
+            )
+        return details
+
+    async def list_changed_files(self, repository: str, number: int) -> tuple[ChangedFile, ...]:
+        """Every changed file, or a refusal once there are more than the cap allows."""
+        limit = self._settings.diff_max_files
+        entries = await self._paginate(
+            f"/repos/{repository}/pulls/{number}/files", params={}, stop_after=limit
+        )
+        if len(entries) > limit:
+            raise PullRequestTooLargeError(
+                "the pull request changes more files than the review cap allows",
+                context={"repository": repository, "pr_number": number, "limit": limit},
+            )
+        return tuple(
+            ChangedFile(
+                path=str(entry["filename"]),
+                status=str(entry.get("status") or ""),
+                additions=int(entry.get("additions") or 0),
+                deletions=int(entry.get("deletions") or 0),
+                previous_path=(
+                    str(entry["previous_filename"]) if entry.get("previous_filename") else None
+                ),
+            )
+            for entry in entries
+        )
+
+    async def get_diff(self, repository: str, number: int) -> str:
+        """The unified diff, read with the cap applied as it arrives.
+
+        Streamed rather than fetched and then measured. Buffering first would mean a
+        forty-megabyte diff is already in memory by the time the cap is consulted, which is
+        the shape of the bug the webhook's body reader exists to avoid.
+        """
+        limit = self._settings.diff_max_bytes
+        path = f"/repos/{repository}/pulls/{number}"
+        headers = {"Accept": "application/vnd.github.diff"}
+        last_error: Exception | None = None
+
+        for attempt in range(MAX_ATTEMPTS):
+            request_headers = {**headers, "Authorization": await self.authorization()}
+            try:
+                async with self._http.stream("GET", path, headers=request_headers) as response:
+                    if _is_rate_limited(response):
+                        await response.aread()
+                        raise GitHubRateLimitedError(
+                            "GitHub rate-limited the diff request",
+                            retry_after_seconds=_rate_limit_hint(response),
+                            context={"repository": repository, "pr_number": number},
+                        )
+                    if response.status_code in RETRYABLE_STATUSES:
+                        await response.aread()
+                        if attempt < MAX_ATTEMPTS - 1:
+                            await asyncio.sleep(_retry_delay(attempt))
+                            continue
+                        raise GitHubUnavailableError(
+                            "GitHub kept failing to return the diff",
+                            context={"status": response.status_code},
+                        )
+                    if response.status_code == 406:
+                        # GitHub's own ceiling: it refuses to render a diff past roughly
+                        # twenty thousand lines. Its refusal and ours mean the same thing.
+                        raise PullRequestTooLargeError(
+                            "GitHub refused to render a diff this large",
+                            context={"repository": repository, "pr_number": number},
+                        )
+                    if response.status_code == 404:
+                        raise AuthenticationError(
+                            "the pull request is not visible to this App",
+                            context={"repository": repository, "pr_number": number},
+                        )
+
+                    declared = response.headers.get("content-length")
+                    if declared and declared.isdigit() and int(declared) > limit:
+                        # Refused before a single byte is read, when GitHub says how big it is.
+                        raise PullRequestTooLargeError(
+                            "the diff is larger than the review cap allows",
+                            context={"bytes": int(declared), "limit": limit},
+                        )
+
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in response.aiter_bytes():
+                        total += len(chunk)
+                        if total > limit:
+                            # Abandoned mid-stream. A truncated diff is worse than none: a
+                            # model shown half a change reports confidently on the half.
+                            raise PullRequestTooLargeError(
+                                "the diff is larger than the review cap allows",
+                                context={"bytes_read": total, "limit": limit},
+                            )
+                        chunks.append(chunk)
+                    return b"".join(chunks).decode("utf-8", errors="replace")
+            except httpx.HTTPError as error:
+                last_error = error
+                if attempt == MAX_ATTEMPTS - 1:
+                    break
+                await asyncio.sleep(_retry_delay(attempt))
+
+        raise GitHubUnavailableError(
+            "the diff could not be fetched",
             context={"attempts": MAX_ATTEMPTS, "error": type(last_error).__name__},
         )

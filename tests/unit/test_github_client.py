@@ -9,7 +9,7 @@ absolutely nowhere else.
 import asyncio
 import json
 import time
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -21,9 +21,12 @@ from app.core.config import Settings
 from app.core.exceptions import (
     AuthenticationError,
     ConfigurationError,
+    FailureClass,
     GitHubRateLimitedError,
     GitHubUnavailableError,
+    PullRequestTooLargeError,
 )
+from app.core.ports import GitHubGateway, PullRequestDetails
 from app.services.github_client import (
     MAX_ATTEMPTS,
     TOKEN_REFRESH_MARGIN_SECONDS,
@@ -424,3 +427,278 @@ class TestTheTokenStaysInTheHeader:
         body = recorder.calls[0].content.decode()
         assert MINTED not in body
         assert json.loads(body) == {"body": "hi"}
+
+
+def pull_request_body(**overrides: Any) -> dict[str, Any]:
+    body: dict[str, Any] = {
+        "number": 7,
+        "title": "Tidy the parser",
+        "state": "open",
+        "draft": False,
+        "head": {"sha": "a" * 40},
+        "base": {"sha": "b" * 40},
+        "changed_files": 3,
+        "additions": 40,
+        "deletions": 12,
+    }
+    body.update(overrides)
+    return body
+
+
+def file_entry(path: str, **overrides: Any) -> dict[str, Any]:
+    entry: dict[str, Any] = {
+        "filename": path,
+        "status": "modified",
+        "additions": 5,
+        "deletions": 2,
+    }
+    entry.update(overrides)
+    return entry
+
+
+def token_client(recorder: Recorder, **overrides: Any) -> GitHubClient:
+    settings = Settings(_env_file=None, github_token="ghp_t", **overrides)
+    return GitHubClient(settings, transport=recorder.transport())
+
+
+class TestThePortIsSatisfied:
+    def test_the_client_is_a_github_gateway(self) -> None:
+        # Checked by the type checker on this assignment: a method renamed or a signature
+        # drifted from the protocol fails here rather than at the first call in production.
+        client: GitHubGateway = GitHubClient(Settings(_env_file=None, github_token="ghp_t"))
+
+        assert client is not None
+
+
+class TestPullRequestMetadata:
+    async def test_it_is_read_from_the_body(self) -> None:
+        recorder = Recorder(httpx.Response(200, json=pull_request_body()))
+
+        async with token_client(recorder) as client:
+            details = await client.get_pull_request("acme/widgets", 7)
+
+        assert details == PullRequestDetails(
+            number=7,
+            title="Tidy the parser",
+            state="open",
+            draft=False,
+            head_sha="a" * 40,
+            base_sha="b" * 40,
+            changed_files=3,
+            additions=40,
+            deletions=12,
+        )
+
+    async def test_a_pull_request_over_the_file_cap_is_refused(self) -> None:
+        """Refused at the cheapest possible moment.
+
+        One call answers it, before a checkout is fetched, a container starts or a token is
+        spent on a model.
+        """
+        recorder = Recorder(httpx.Response(200, json=pull_request_body(changed_files=21)))
+
+        async with token_client(recorder, diff_max_files=20) as client:
+            with pytest.raises(PullRequestTooLargeError) as caught:
+                await client.get_pull_request("acme/widgets", 7)
+
+        assert caught.value.failure_class is FailureClass.POLICY_REJECTION
+        assert caught.value.retryable is False
+
+    async def test_a_pull_request_at_the_cap_is_allowed(self) -> None:
+        # The cap is a maximum, not a threshold to fall short of.
+        recorder = Recorder(httpx.Response(200, json=pull_request_body(changed_files=20)))
+
+        async with token_client(recorder, diff_max_files=20) as client:
+            details = await client.get_pull_request("acme/widgets", 7)
+
+        assert details.changed_files == 20
+
+    async def test_a_head_sha_that_moved_is_reported_not_corrected(self) -> None:
+        # The job's SHA and GitHub's can differ, and when they do the revision has been
+        # pushed past. Deciding that is the caller's business; this layer reports.
+        recorder = Recorder(httpx.Response(200, json=pull_request_body(head={"sha": "c" * 40})))
+
+        async with token_client(recorder) as client:
+            details = await client.get_pull_request("acme/widgets", 7)
+
+        assert details.head_sha == "c" * 40
+
+    async def test_a_missing_pull_request_is_treated_as_lost_access(self) -> None:
+        # GitHub answers 404 rather than 403 for something the caller may not see, by design:
+        # a 403 would confirm it exists.
+        recorder = Recorder(httpx.Response(404, json={"message": "Not Found"}))
+
+        async with token_client(recorder) as client:
+            with pytest.raises(AuthenticationError):
+                await client.get_pull_request("acme/widgets", 7)
+
+
+class TestChangedFiles:
+    async def test_pages_are_followed(self) -> None:
+        recorder = Recorder(
+            httpx.Response(
+                200,
+                json=[file_entry("a.py"), file_entry("b.py")],
+                headers={
+                    "link": "<https://api.github.com/repos/acme/widgets/pulls/7/files"
+                    '?page=2&per_page=100>; rel="next"'
+                },
+            ),
+            httpx.Response(200, json=[file_entry("c.py")]),
+        )
+
+        async with token_client(recorder) as client:
+            files = await client.list_changed_files("acme/widgets", 7)
+
+        assert [f.path for f in files] == ["a.py", "b.py", "c.py"]
+
+    async def test_the_cursor_is_not_sent_twice(self) -> None:
+        """The next link already carries the query.
+
+        Passing the original parameters again would have httpx merge them into the absolute
+        URL, and GitHub would see two `per_page` values on one request.
+        """
+        recorder = Recorder(
+            httpx.Response(
+                200,
+                json=[file_entry("a.py")],
+                headers={
+                    "link": "<https://api.github.com/repos/acme/widgets/pulls/7/files"
+                    '?page=2&per_page=100>; rel="next"'
+                },
+            ),
+            httpx.Response(200, json=[]),
+        )
+
+        async with token_client(recorder) as client:
+            await client.list_changed_files("acme/widgets", 7)
+
+        second = recorder.calls[1]
+        assert second.url.params.get_list("per_page") == ["100"]
+        assert second.url.params.get_list("page") == ["2"]
+
+    async def test_more_files_than_the_cap_is_refused(self) -> None:
+        recorder = Recorder(httpx.Response(200, json=[file_entry(f"f{n}.py") for n in range(25)]))
+
+        async with token_client(recorder, diff_max_files=20) as client:
+            with pytest.raises(PullRequestTooLargeError):
+                await client.list_changed_files("acme/widgets", 7)
+
+    async def test_paging_stops_once_the_cap_is_passed(self) -> None:
+        # A pull request with four hundred files would otherwise cost four round trips to
+        # learn what the first page already proved.
+        recorder = Recorder(
+            httpx.Response(
+                200,
+                json=[file_entry(f"f{n}.py") for n in range(100)],
+                headers={
+                    "link": "<https://api.github.com/repos/acme/widgets/pulls/7/files"
+                    '?page=2>; rel="next"'
+                },
+            ),
+            httpx.Response(200, json=[file_entry("late.py")]),
+        )
+
+        async with token_client(recorder, diff_max_files=20) as client:
+            with pytest.raises(PullRequestTooLargeError):
+                await client.list_changed_files("acme/widgets", 7)
+
+        assert len(recorder.calls) == 1
+
+    async def test_a_rename_carries_its_old_path(self) -> None:
+        # Without it a rename reads as a deletion plus an unrelated addition.
+        recorder = Recorder(
+            httpx.Response(
+                200,
+                json=[
+                    file_entry("new.py", status="renamed", previous_filename="old.py"),
+                    file_entry("kept.py"),
+                ],
+            )
+        )
+
+        async with token_client(recorder) as client:
+            files = await client.list_changed_files("acme/widgets", 7)
+
+        assert files[0].previous_path == "old.py"
+        assert files[1].previous_path is None
+
+
+class TestTheDiff:
+    async def test_it_is_requested_as_a_diff_and_returned(self) -> None:
+        patch = "diff --git a/x.py b/x.py\n+print('hi')\n"
+        recorder = Recorder(httpx.Response(200, text=patch))
+
+        async with token_client(recorder) as client:
+            diff = await client.get_diff("acme/widgets", 7)
+
+        assert diff == patch
+        assert recorder.calls[0].headers["accept"] == "application/vnd.github.diff"
+
+    async def test_a_declared_length_over_the_cap_is_refused_before_reading(self) -> None:
+        recorder = Recorder(httpx.Response(200, content=b"x" * 500))
+
+        async with token_client(recorder, diff_max_bytes=100) as client:
+            with pytest.raises(PullRequestTooLargeError) as caught:
+                await client.get_diff("acme/widgets", 7)
+
+        assert caught.value.context["bytes"] == 500
+
+    async def test_a_chunked_diff_over_the_cap_is_abandoned_mid_stream(self) -> None:
+        """No `Content-Length`, so the cap has to hold while the bytes arrive.
+
+        Buffering first would mean a forty-megabyte diff is already in memory by the time the
+        cap is consulted, which is the bug the webhook's body reader exists to avoid.
+        """
+
+        async def many_chunks() -> Any:
+            for _ in range(50):
+                yield b"y" * 100
+
+        recorder = Recorder(httpx.Response(200, content=many_chunks()))
+
+        async with token_client(recorder, diff_max_bytes=250) as client:
+            with pytest.raises(PullRequestTooLargeError) as caught:
+                await client.get_diff("acme/widgets", 7)
+
+        # Stopped as soon as the cap was passed, not after the whole 5,000 bytes.
+        assert cast(int, caught.value.context["bytes_read"]) <= 350
+
+    async def test_a_diff_at_the_cap_is_returned(self) -> None:
+        recorder = Recorder(httpx.Response(200, content=b"z" * 100))
+
+        async with token_client(recorder, diff_max_bytes=100) as client:
+            diff = await client.get_diff("acme/widgets", 7)
+
+        assert len(diff) == 100
+
+    async def test_githubs_own_refusal_is_read_as_too_large(self) -> None:
+        # It stops rendering a diff past roughly twenty thousand lines. Its refusal and ours
+        # mean the same thing.
+        recorder = Recorder(httpx.Response(406, json={"message": "too large"}))
+
+        async with token_client(recorder) as client:
+            with pytest.raises(PullRequestTooLargeError):
+                await client.get_diff("acme/widgets", 7)
+
+    async def test_a_server_error_is_retried(self) -> None:
+        recorder = Recorder(
+            httpx.Response(503, text="unavailable"), httpx.Response(200, text="diff --git\n")
+        )
+
+        async with token_client(recorder) as client:
+            diff = await client.get_diff("acme/widgets", 7)
+
+        assert diff == "diff --git\n"
+        assert len(recorder.calls) == 2
+
+    async def test_a_rate_limit_is_raised_as_one(self) -> None:
+        recorder = Recorder(
+            httpx.Response(403, headers={"retry-after": "9"}, json={"message": "slow down"})
+        )
+
+        async with token_client(recorder) as client:
+            with pytest.raises(GitHubRateLimitedError) as caught:
+                await client.get_diff("acme/widgets", 7)
+
+        assert caught.value.retry_after_seconds == 9.0

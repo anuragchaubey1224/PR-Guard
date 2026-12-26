@@ -218,6 +218,15 @@ class RepositoryTooLargeError(PolicyRejectionError):
     """The checkout exceeded the configured size or file-count cap."""
 
 
+class PullRequestTooLargeError(PolicyRejectionError):
+    """The pull request changes more files, hunks or bytes than the review caps allow.
+
+    Separate from `RepositoryTooLargeError`, which is about a checkout too big to fetch. A
+    small repository can hold a pull request nobody should hand to a model, and a huge
+    repository can hold a two-line change that is perfectly reviewable.
+    """
+
+
 class UnsupportedEcosystemError(PolicyRejectionError):
     """The repository is not a Python/pytest project as scoped for this version."""
 
