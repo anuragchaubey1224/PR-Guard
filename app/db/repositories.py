@@ -36,12 +36,17 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.enums import (
     ALLOWED_JOB_TRANSITIONS,
     TERMINAL_JOB_STATES,
+    AgentRole,
     JobState,
     OutboxState,
+    PublicationState,
+    ReportVerdict,
+    SandboxPhase,
     SkipReason,
 )
 from app.core.exceptions import (
     BudgetExhaustedError,
+    DatabaseUnavailableError,
     FailureClass,
     IllegalStateTransitionError,
 )
@@ -50,7 +55,9 @@ from app.db.models import (
     AgentRun,
     AuditEvent,
     OutboxEvent,
+    PatchAttempt,
     PRJob,
+    PRReport,
     SandboxRun,
     WorkerHeartbeat,
 )
@@ -625,3 +632,196 @@ class DailyLedger:
                 "the daily token budget is spent",
                 context={"spent_today": spent, "limit": self._limit},
             )
+
+
+# ------------------------------------------------------- what a run produced ---
+
+
+SANDBOX_OUTPUT_TAIL: Final = 16_384
+"""How much of a container's output is kept.
+
+A tail, for audit. The full capture is bounded in code and held in memory for the agents;
+persisting all of it for every run would spend disk this host does not have, and the part
+worth reading afterwards is the end.
+"""
+
+
+async def record_sandbox_run(
+    session: AsyncSession,
+    *,
+    job_id: UUID,
+    phase: SandboxPhase,
+    image: str,
+    exit_code: int | None,
+    timed_out: bool,
+    oom_killed: bool,
+    duration_ms: int,
+    output: str,
+    redactor: Redactor,
+) -> UUID:
+    """Write down that a container ran, and how it ended.
+
+    Redacted on the way in, not on the way out. Output that reached a row unredacted has
+    already been written to disk, and every later reader -- a report, a log, an operator with
+    `psql` -- sees it.
+    """
+    run = SandboxRun(
+        job_id=job_id,
+        phase=phase,
+        image=image,
+        exit_code=exit_code,
+        timed_out=timed_out,
+        oom_killed=oom_killed,
+        removed=True,
+        duration_ms=max(0, duration_ms),
+        output_tail=redactor.text(output)[-SANDBOX_OUTPUT_TAIL:] or None,
+    )
+    session.add(run)
+    await session.flush()
+    return run.id
+
+
+async def record_patch_attempt(
+    session: AsyncSession,
+    *,
+    job_id: UUID,
+    attempt_number: int,
+    diff: str | None,
+    analysis_summary: str | None,
+    verified: bool,
+    rejection_reason: str | None = None,
+    redactor: Redactor,
+) -> UUID:
+    """Write down one validated patch and what became of it.
+
+    A row exists only for a diff that passed validation and entered a sandbox, which is
+    exactly when the attempt counter moves. A refused diff leaves no row here, because it was
+    never an attempt -- it is recorded as an audit event instead.
+    """
+    attempt = PatchAttempt(
+        job_id=job_id,
+        attempt_number=attempt_number,
+        analysis_summary=_bounded(redactor.text(analysis_summary or ""), 4_096) or None,
+        diff=_bounded(diff or "", 65_536) or None,
+        verified=verified,
+        rejection_reason=_bounded(redactor.text(rejection_reason or ""), 512) or None,
+    )
+    session.add(attempt)
+    await session.flush()
+    return attempt.id
+
+
+async def record_agent_run(
+    session: AsyncSession,
+    *,
+    job_id: UUID,
+    role: AgentRole,
+    provider: str,
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    latency_ms: int | None,
+    succeeded: bool,
+    failure_class: FailureClass | None = None,
+) -> UUID:
+    """Write down one model call's tokens and model id.
+
+    Tokens and the model, never a price. Providers change their prices, and a stored cost
+    would quietly become wrong in a table nobody thinks to migrate.
+    """
+    run = AgentRun(
+        job_id=job_id,
+        role=role,
+        provider=provider,
+        model=model,
+        prompt_tokens=max(0, prompt_tokens),
+        completion_tokens=max(0, completion_tokens),
+        latency_ms=latency_ms,
+        succeeded=succeeded,
+        failure_class=failure_class,
+    )
+    session.add(run)
+    await session.flush()
+    return run.id
+
+
+async def upsert_report(
+    session: AsyncSession,
+    *,
+    job_id: UUID,
+    verdict: ReportVerdict,
+    body: str,
+    patch_verified: bool,
+) -> UUID:
+    """Store the comment body before it is posted.
+
+    Before, deliberately. A crash between rendering and posting leaves a row that knows what
+    it meant to say, so the next attempt republishes the same text rather than re-deriving it
+    from a state the graph no longer holds.
+
+    One row per job, so a retry updates rather than inserts: the unique constraint on
+    `job_id` is what makes that true rather than hoped for.
+    """
+    statement = (
+        insert(PRReport)
+        .values(
+            job_id=job_id,
+            verdict=verdict,
+            body=body[:65_536],
+            patch_verified=patch_verified,
+            publication_state=PublicationState.PENDING,
+        )
+        .on_conflict_do_update(
+            index_elements=[PRReport.job_id],
+            set_={
+                "verdict": verdict,
+                "body": body[:65_536],
+                "patch_verified": patch_verified,
+            },
+        )
+        .returning(PRReport.id)
+    )
+    identifier = await session.scalar(statement)
+    if identifier is None:  # pragma: no cover -- RETURNING always yields on an upsert
+        raise DatabaseUnavailableError("the report row could not be written")
+    return identifier
+
+
+async def recorded_comment_id(session: AsyncSession, job_id: UUID) -> int | None:
+    """The comment this job posted last time, if it posted one."""
+    return await session.scalar(select(PRReport.comment_id).where(PRReport.job_id == job_id))
+
+
+async def record_publication(
+    session: AsyncSession,
+    *,
+    job_id: UUID,
+    comment_id: int | None,
+    state: PublicationState,
+    error: str | None = None,
+) -> None:
+    """Write down which comment carries this job's report, and whether it got there.
+
+    The attempt count is incremented here rather than set, so a row that has been through
+    three failures says three -- the number is the point, and overwriting it would lose
+    exactly the signal that distinguishes a flaky minute from a broken installation.
+    """
+    await session.execute(
+        update(PRReport)
+        .where(PRReport.job_id == job_id)
+        .values(
+            comment_id=comment_id,
+            publication_state=state,
+            publication_attempts=PRReport.publication_attempts + 1,
+            published_at=func.now() if state is PublicationState.PUBLISHED else None,
+            last_error=(error or None) if error is None else error[:1_024],
+        )
+        # The session holds no PRReport for this job, and if it ever did, an in-Python sync
+        # pass would read rows this statement just changed. Every bulk update here opts out
+        # for the same reason, and a test asserts that none forgets.
+        .execution_options(synchronize_session=False)
+    )
+
+
+def _bounded(text: str, limit: int) -> str:
+    return text[:limit]

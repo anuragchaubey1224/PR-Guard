@@ -23,6 +23,7 @@ from app.core.redaction import Redactor
 from app.db import repositories
 from app.db.models import PRJob
 from app.db.session import Database
+from app.worker import pipeline, tasks
 from app.worker.arq_worker import (
     CONTAINER_SLOT_KEY,
     DATABASE_KEY,
@@ -71,6 +72,38 @@ def context(**overrides: Any) -> WorkerCtx:
         REDACTOR_KEY: Redactor(),
         CONTAINER_SLOT_KEY: None,
     }
+
+
+@pytest.fixture(autouse=True)
+def a_stub_pipeline(monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """Replace the review itself, and record what it was asked to do.
+
+    The pipeline has its own tests; what this file is about is the three guards and the
+    transaction boundaries around them. Stubbing it keeps those assertions about the task
+    rather than about a checkout.
+    """
+    seen: dict[str, Any] = {}
+
+    async def _review(ports: Any, identity: Any, deadline: Any) -> Any:
+        seen["ports"] = ports
+        seen["identity"] = identity
+        seen["deadline"] = deadline
+        return pipeline.Outcome(
+            state=JobState.SUCCEEDED,
+            verdict="tests_passed",
+            comment_id=4242,
+            patch_attempts=0,
+            body_length=900,
+        )
+
+    def _ports(_ctx: Any) -> Any:
+        return object()
+
+    monkeypatch.setattr(pipeline, "review", _review)
+    # Patched where it is used, not where it is defined: `tasks` imported the name at module
+    # scope, so a stand-in on `arq_worker` would never be reached.
+    monkeypatch.setattr(tasks, "ports_of", _ports)
+    return seen
 
 
 @pytest.fixture(autouse=True)
@@ -146,18 +179,33 @@ class TestTheGuards:
 
 
 class TestTheRun:
-    async def test_a_queued_job_runs_to_a_terminal_state(self, recorded: dict[str, Any]) -> None:
+    async def test_a_queued_job_is_handed_to_the_pipeline(
+        self, recorded: dict[str, Any], a_stub_pipeline: dict[str, Any]
+    ) -> None:
         recorded["job"] = a_job(JobState.QUEUED)
 
         outcome = await run_pr_job(context(), str(recorded["job"].id))
 
         assert outcome == OUTCOME_COMPLETED
+        identity = a_stub_pipeline["identity"]
+        assert identity.head_sha == HEAD_SHA
+        assert identity.repository == "acme/widgets"
+        assert identity.pr_number == 7
+
+    async def test_the_run_is_marked_running_before_any_work(
+        self, recorded: dict[str, Any]
+    ) -> None:
+        """One transition in this module, and the pipeline owns the rest.
+
+        A task that also moved the job to its terminal state would be a second place the
+        state machine is driven from, and the two would disagree the first time one changed.
+        """
+        recorded["job"] = a_job(JobState.QUEUED)
+
+        await run_pr_job(context(), str(recorded["job"].id))
+
         moves = [(expected, target) for expected, target, _deadline in recorded["transitions"]]
-        assert moves == [
-            (JobState.QUEUED, JobState.RUNNING),
-            (JobState.RUNNING, JobState.PUBLISHING),
-            (JobState.PUBLISHING, JobState.SUCCEEDED),
-        ]
+        assert moves == [(JobState.QUEUED, JobState.RUNNING)]
 
     async def test_the_deadline_is_stamped_when_the_run_starts(
         self, recorded: dict[str, Any]
@@ -181,25 +229,34 @@ class TestTheRun:
             <= datetime.now(UTC) + timedelta(seconds=budget)
         )
 
-    async def test_the_record_says_plainly_that_nothing_was_reviewed(
-        self, recorded: dict[str, Any]
+    async def test_the_pipeline_is_given_the_same_deadline(
+        self, recorded: dict[str, Any], a_stub_pipeline: dict[str, Any]
     ) -> None:
-        # The state alone would claim a review that never happened, so the audit row says
-        # otherwise for anything reading the database later.
+        """The same one, not a second computation of it.
+
+        Two clocks would mean the state machine's deadline and the one the graph enforces
+        could differ, and the job would be killed by whichever was tighter without the
+        report saying why.
+        """
         recorded["job"] = a_job(JobState.QUEUED)
 
         await run_pr_job(context(), str(recorded["job"].id))
 
-        audit = recorded["audits"][0]
-        assert audit["event_type"] == "skeleton_run_completed"
-        assert "no review was performed" in str(audit["payload"]["note"])
+        _expected, _target, stamped = recorded["transitions"][0]
+        assert a_stub_pipeline["deadline"] == stamped
 
-    async def test_the_audit_writer_is_given_the_redactor(self, recorded: dict[str, Any]) -> None:
+    async def test_the_outcome_is_logged_with_the_comment_it_posted(
+        self, recorded: dict[str, Any], caplog: pytest.LogCaptureFixture
+    ) -> None:
         recorded["job"] = a_job(JobState.QUEUED)
 
-        await run_pr_job(context(), str(recorded["job"].id))
+        with caplog.at_level(logging.INFO):
+            await run_pr_job(context(), str(recorded["job"].id))
 
-        assert isinstance(recorded["audits"][0]["redactor"], Redactor)
+        finished = [r for r in caplog.records if r.message == "run finished"]
+        assert len(finished) == 1
+        assert finished[0].comment_id == 4242  # type: ignore[attr-defined]
+        assert finished[0].verdict == "tests_passed"  # type: ignore[attr-defined]
 
 
 class TestTheQueueContract:

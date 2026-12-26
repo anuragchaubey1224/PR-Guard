@@ -360,7 +360,7 @@ async def _ask(
     from app.agent.llm_client import complete_json
 
     return await complete_json(
-        deps.llm,  # type: ignore[arg-type]
+        deps.llm,
         role=role,
         system=prompts.system_prompt(role),
         user=user,

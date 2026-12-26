@@ -480,6 +480,7 @@ class TestPullRequestMetadata:
         assert details == PullRequestDetails(
             number=7,
             title="Tidy the parser",
+            body="",
             state="open",
             draft=False,
             head_sha="a" * 40,

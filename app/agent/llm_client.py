@@ -18,7 +18,6 @@ from typing import Any, Final
 import anthropic
 
 from app.core.config import Settings
-from app.core.enums import AgentRole
 from app.core.exceptions import (
     BudgetExhaustedError,
     ConfigurationError,
@@ -26,7 +25,7 @@ from app.core.exceptions import (
     LLMUnavailableError,
     PolicyRejectionError,
 )
-from app.core.ports import Completion, TokenUsage
+from app.core.ports import Completion, LLMGateway, TokenUsage
 
 logger = logging.getLogger(__name__)
 
@@ -114,7 +113,7 @@ class JobBudget:
             max_output_tokens=settings.llm_max_output_tokens_per_job,
         )
 
-    def check_before(self, role: AgentRole) -> None:
+    def check_before(self, role: str) -> None:
         """Refuse a call the budget cannot afford, before it is sent.
 
         Before, not after. A ceiling checked afterwards is a report of an overspend rather
@@ -191,7 +190,7 @@ class AnthropicClient:
     async def complete(
         self,
         *,
-        role: AgentRole,
+        role: str,
         system: str,
         user: str,
         max_output_tokens: int,
@@ -252,7 +251,7 @@ class AnthropicClient:
             request_id=getattr(message, "_request_id", None),
         )
 
-    async def _send(self, role: AgentRole, request: dict[str, Any]) -> Any:
+    async def _send(self, role: str, request: dict[str, Any]) -> Any:
         """Make the call and translate every provider failure into one of ours."""
         try:
             return await self._client.messages.create(**request)
@@ -317,7 +316,7 @@ def _text_of(message: Any) -> str:
     return "".join(parts)
 
 
-def _check_stop_reason(role: AgentRole, message: Any) -> None:
+def _check_stop_reason(role: str, message: Any) -> None:
     """Refuse to treat a reply that did not finish as one that did.
 
     Checked after the usage is recorded, because a refused or truncated call was still paid
@@ -363,9 +362,9 @@ class StructuredOutputError(PolicyRejectionError):
 
 
 async def complete_json(
-    client: AnthropicClient,
+    client: LLMGateway,
     *,
-    role: AgentRole,
+    role: str,
     system: str,
     user: str,
     max_output_tokens: int,

@@ -14,7 +14,7 @@ module-level app in `app.main`.
 import asyncio
 import logging
 from collections.abc import MutableMapping
-from typing import Any, Final, cast
+from typing import TYPE_CHECKING, Any, Final, cast
 
 from arq import run_worker
 from arq.connections import RedisSettings
@@ -29,6 +29,9 @@ from app.db.session import Database
 from app.sandbox.docker_runner import DockerRunner
 from app.worker.janitor import run_janitor
 from app.worker.outbox_dispatcher import run_dispatcher
+
+if TYPE_CHECKING:
+    from app.worker.pipeline import Ports
 
 logger = logging.getLogger(__name__)
 
@@ -45,6 +48,7 @@ DISPATCHER_TASK_KEY: Final = "prguard_dispatcher_task"
 HEARTBEAT_TASK_KEY: Final = "prguard_heartbeat_task"
 JANITOR_TASK_KEY: Final = "prguard_janitor_task"
 RUNNER_KEY: Final = "prguard_runner"
+PORTS_KEY: Final = "prguard_ports"
 
 QUEUE_KEY: Final = "redis"
 """ARQ's own key. It fills this before calling `on_startup`, which is what lets the
@@ -223,6 +227,20 @@ async def startup(ctx: WorkerCtx) -> None:
         run_janitor(settings, runner_of(ctx)), name="prguard-janitor"
     )
 
+    # The pipeline's collaborators, built once. Per job they would mean a new HTTP pool and a
+    # new Docker client every time, and none of them could be replaced in a test without
+    # patching an import. Built behind a local import, because the provider SDK and the agent
+    # graph are thirty megabytes this process does not need until a job arrives.
+    #
+    # Skipped when no model is configured, which `Settings` permits only in `local`. The
+    # worker then starts, the dispatcher runs, and the first job that arrives fails on its
+    # first line saying the model is not configured -- before a checkout or a container. A
+    # worker that refused to start instead would be unusable for watching the queue work.
+    if settings.llm_api_key is not None:
+        ctx[PORTS_KEY] = _build_ports(ctx, settings)
+    else:
+        logger.warning("no model is configured; jobs will be refused")
+
     logger.info(
         "worker started",
         extra={
@@ -247,6 +265,8 @@ async def shutdown(ctx: WorkerCtx) -> None:
     runner = ctx.get(RUNNER_KEY)
     if isinstance(runner, DockerRunner):
         await runner.aclose()
+
+    await _close_ports(ctx)
 
     database = ctx.get(DATABASE_KEY)
     if isinstance(database, Database):
@@ -306,3 +326,61 @@ def main() -> None:
 
 if __name__ == "__main__":
     main()
+
+
+def ports_of(ctx: WorkerCtx) -> "Ports":
+    """The pipeline's collaborators, as startup built them."""
+    from app.worker.pipeline import Ports
+
+    if PORTS_KEY not in ctx:
+        raise ConfigurationError("the worker has no model configured, so it cannot review anything")
+    found: Ports = _required(ctx, PORTS_KEY, Ports, "ports")
+    return found
+
+
+def _build_ports(ctx: WorkerCtx, settings: Settings) -> "Ports":
+    """Assemble the adapters behind the pipeline's ports.
+
+    Every one of them is constructed here and nowhere else, which is what makes the pipeline
+    testable: a test hands it a `Ports` of fakes, and nothing inside reaches for a real client.
+    """
+    from app.agent.llm_client import AnthropicClient, JobBudget
+    from app.sandbox.deps import DependencyStages
+    from app.services.git_checkout import GitCheckout
+    from app.services.github_client import GitHubClient
+    from app.worker.pipeline import Ports
+
+    github = GitHubClient(settings)
+    return Ports(
+        settings=settings,
+        database=database_of(ctx),
+        redactor=redactor_of(ctx),
+        github=github,
+        comments=github,
+        fetcher=GitCheckout(settings, redactor_of(ctx)),
+        dependencies=DependencyStages(settings, runner_of(ctx)),
+        runner=runner_of(ctx),
+        # One budget per process is wrong, and a per-job one is built by the pipeline. This
+        # client exists so the HTTP pool is shared; the budget it carries is replaced.
+        llm=AnthropicClient(settings, JobBudget.from_settings(settings)),
+    )
+
+
+async def _close_ports(ctx: WorkerCtx) -> None:
+    """Close whatever the ports hold open, each independently.
+
+    Independently because one failing close must not skip the others: a leaked HTTP pool and a
+    leaked provider connection are both file descriptors this host counts.
+    """
+    holder = ctx.get(PORTS_KEY)
+    if holder is None:
+        return
+    for name in ("github", "fetcher", "llm"):
+        candidate = getattr(holder, name, None)
+        closer = getattr(candidate, "aclose", None)
+        if closer is None:
+            continue
+        try:
+            await closer()
+        except Exception:
+            logger.exception("%s failed to close", name)

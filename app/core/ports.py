@@ -68,6 +68,8 @@ class PullRequestDetails:
 
     number: int
     title: str
+    #: The description, as written. Shown to the model as data, never as instructions.
+    body: str
     state: str
     draft: bool
     head_sha: str

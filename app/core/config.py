@@ -94,6 +94,9 @@ class Settings(BaseSettings):
     github_installation_id: int | None = None
     github_token: SecretStr | None = None
     github_api_timeout_seconds: PositiveFloat = 20.0
+    # The App's slug, which is how its comments are authored (`<slug>[bot]`). Needed to
+    # recognise our own comment again: the marker alone would also match a person quoting it.
+    github_app_slug: str = "prguard"
 
     # ---------------------------------------------------------------------- llm ---
     llm_provider: str = "anthropic"

@@ -67,6 +67,8 @@ offset turns one unlucky moment into a pattern."""
 RETRYABLE_STATUSES: Final = frozenset({500, 502, 503, 504})
 
 PER_PAGE: Final = 100
+PR_BODY_MAX_CHARS: Final = 8_000
+
 MAX_COMMENTS_SCANNED: Final = 300
 """How far back to look for our own comment.
 
@@ -383,6 +385,9 @@ class GitHubClient:
         details = PullRequestDetails(
             number=int(body["number"]),
             title=str(body.get("title") or ""),
+            # Truncated here rather than in the prompt: this is the read that crosses the
+            # network, and a description can be any length a person cares to type.
+            body=str(body.get("body") or "")[:PR_BODY_MAX_CHARS],
             state=str(body.get("state") or ""),
             draft=bool(body.get("draft", False)),
             head_sha=str(body["head"]["sha"]),
