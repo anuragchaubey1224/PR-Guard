@@ -10,8 +10,10 @@ builds the image and checks the result.
 
 import re
 from pathlib import Path
+from typing import Any
 
 import pytest
+import yaml
 
 from tests.conftest import PROJECT_ROOT
 
@@ -182,3 +184,151 @@ class TestTheApiServesOneProcess:
         """`--factory`, because a module-level application would read configuration at import
         time -- which is also what makes a second one impossible to build in a test."""
         assert "--factory" in CONTROL_PLANE.read_text()
+
+
+# ------------------------------------------------------------ the deployment ---
+
+COMPOSE = PROJECT_ROOT / "docker-compose.yml"
+
+
+def compose() -> dict[str, Any]:
+    """The deployment file, parsed.
+
+    Parsed rather than pattern-matched, because what these tests assert is structural: which
+    service holds which mount, and which holds a port. A regular expression over YAML would
+    pass on a file that put the Docker socket in the API.
+    """
+    return yaml.safe_load(COMPOSE.read_text())
+
+
+def services() -> dict[str, dict[str, Any]]:
+    return compose()["services"]
+
+
+class TestOnlyTheEdgeIsReachable:
+    """The database and Redis have no host port at all.
+
+    Not "they require a password" -- they are not addressable. A published PostgreSQL on a
+    public host is found by a scanner within the hour, and the only defence that does not
+    depend on getting authentication exactly right is having no route to it.
+    """
+
+    def test_nginx_is_the_only_service_with_published_ports(self) -> None:
+        published = {name: spec["ports"] for name, spec in services().items() if spec.get("ports")}
+
+        assert set(published) == {"nginx"}
+
+    def test_the_api_is_exposed_to_the_network_but_not_the_host(self) -> None:
+        api = services()["api"]
+
+        assert "ports" not in api
+        assert api["expose"] == ["8000"]
+
+    def test_every_service_is_on_the_private_network(self) -> None:
+        for name, spec in services().items():
+            assert spec.get("networks") == ["private"], f"{name} is not on the private network"
+
+
+class TestTheDockerSocketGoesToOneService:
+    """The worker starts containers; nothing else has any reason to reach the daemon.
+
+    A read-only socket is still root on the host by another name -- anything that can create
+    a container can mount `/`. Which service holds it is the single most consequential line
+    in this file, so it is asserted by exclusion rather than by inspection: a new service
+    with a socket fails this test without anybody remembering to add one.
+    """
+
+    def test_only_the_worker_holds_it(self) -> None:
+        holders = {
+            name
+            for name, spec in services().items()
+            if any("docker.sock" in str(volume) for volume in spec.get("volumes", []))
+        }
+
+        assert holders == {"worker"}
+
+    def test_it_is_mounted_read_only(self) -> None:
+        volumes = services()["worker"]["volumes"]
+        socket = next(volume for volume in volumes if "docker.sock" in str(volume))
+
+        assert str(socket).endswith(":ro")
+
+
+class TestTheMemoryBudgetIsWrittenDown:
+    """§4's figures, as limits rather than intentions.
+
+    A process over its share is killed and restarted, which is visible in `docker ps` and in
+    the logs. Without limits it takes the host's memory instead, and every other service gets
+    slower for a reason nobody can attribute to it.
+    """
+
+    def test_every_service_declares_a_limit(self) -> None:
+        for name, spec in services().items():
+            assert spec.get("mem_limit"), f"{name} has no memory limit"
+
+    def test_the_total_leaves_room_for_a_sandbox(self) -> None:
+        """The control plane plus one 256 MB sandbox has to fit in 1 GB.
+
+        The sandbox is not in this file -- the worker starts it -- so its share has to be
+        subtracted here or the limits would add up to a host that cannot run a job.
+        """
+        limits = [spec["mem_limit"] for spec in services().values()]
+        total = sum(int(str(limit).rstrip("m")) for limit in limits)
+        # `migrate` exits before the long-running services matter, so its share is not
+        # resident at the same time as the rest.
+        resident = total - int(str(services()["migrate"]["mem_limit"]).rstrip("m"))
+
+        assert resident + 256 <= 1024, f"the control plane and a sandbox need {resident + 256} MB"
+
+
+class TestMigrationsRunOnceBeforeAnythingElse:
+    def test_both_long_running_services_wait_for_them(self) -> None:
+        """Not from the API's startup: two processes racing to migrate one database is a
+        deadlock on a good day and a half-applied schema on a bad one."""
+        for name in ("api", "worker"):
+            condition = services()[name]["depends_on"]["migrate"]["condition"]
+            assert condition == "service_completed_successfully"
+
+    def test_the_migration_service_does_not_restart(self) -> None:
+        """`unless-stopped` on a one-shot container is an infinite loop of migrations."""
+        assert services()["migrate"]["restart"] == "no"
+
+
+class TestTheControlPlaneCannotWriteToItself:
+    @pytest.mark.parametrize("name", ["api", "worker", "migrate"])
+    def test_the_root_filesystem_is_read_only(self, name: str) -> None:
+        assert services()[name]["read_only"] is True
+
+    @pytest.mark.parametrize("name", ["api", "worker", "migrate", "nginx"])
+    def test_no_service_may_gain_privileges(self, name: str) -> None:
+        assert "no-new-privileges:true" in services()[name]["security_opt"]
+
+    def test_the_one_writable_path_is_the_workspace_volume(self) -> None:
+        """A read-only root with no writable workspace would fail on the first checkout, and
+        a writable root would let a compromised worker persist."""
+        volumes = services()["worker"]["volumes"]
+        workspaces = [v for v in volumes if "workspaces" in str(v)]
+
+        assert len(workspaces) == 1
+        assert not str(workspaces[0]).endswith(":ro")
+
+
+class TestEveryImageIsPinned:
+    def test_no_service_names_a_floating_tag(self) -> None:
+        for name, spec in services().items():
+            image = spec.get("image")
+            if image is None or image.startswith("${"):
+                # Built from this repository: pinned by the deploy pipeline, which substitutes
+                # a digest, with a local tag as the fallback for a developer's machine.
+                continue
+            assert DIGEST.search(image), f"{name} uses a floating image: {image}"
+
+
+class TestLogsCannotFillTheDisk:
+    def test_every_service_caps_its_own_log(self) -> None:
+        """Disk is a budget too. An unbounded json-file log is the most common way a small
+        host runs out of space, and it fails everything at once when it does."""
+        for name, spec in services().items():
+            options = spec.get("logging", {}).get("options", {})
+            assert options.get("max-size"), f"{name} has no log size cap"
+            assert options.get("max-file"), f"{name} keeps unbounded log files"

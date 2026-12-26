@@ -1,0 +1,204 @@
+# The deployment, as one file.
+#
+# Six services on a 1 GB host, with the memory budget from §4 written into `mem_limit` rather
+# than hoped for. The limits are the plan: a process that exceeds its share is killed and
+# restarted, which is visible, instead of taking the host's memory and making every other
+# service slow in a way nobody can attribute.
+#
+# Three properties this file exists to hold:
+#
+#   * Only Nginx is published. Everything else talks over a private network and has no host
+#     port at all, so the database and Redis are unreachable from outside the host even if
+#     their own authentication were wrong.
+#   * The Docker socket reaches the worker and nothing else. The worker is the only process
+#     that starts containers; the API has no use for it, and a socket in the API would make
+#     an HTTP bug into root on the host.
+#   * Every image is referenced by digest. A tag is a pointer somebody else can move, and a
+#     deployment that resolves differently from the one that was tested is not the same
+#     deployment.
+
+name: prguard
+
+x-control-plane: &control-plane
+  # One image, two processes. Built by `deploy.yml` and referenced by digest in production;
+  # the local tag is what `docker compose up` uses on a developer's machine.
+  image: ${PRGUARD_IMAGE:-prguard-control:local}
+  restart: unless-stopped
+  env_file:
+    - .env
+  networks:
+    - private
+  # Nothing in the control plane writes to its own filesystem. The workspace volume is the
+  # one exception and it is mounted where it is needed.
+  read_only: true
+  tmpfs:
+    - /tmp:size=16m,mode=1777,noexec,nosuid,nodev
+  security_opt:
+    - no-new-privileges:true
+  logging: &logging
+    driver: json-file
+    options:
+      max-size: 10m
+      max-file: "3"
+
+services:
+  # ----------------------------------------------------------------- data ---
+
+  postgres:
+    image: postgres:17-alpine@sha256:84962f84a57fd2e6333de040999ad81cb6497e10bbf428579955fec06c5db325
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:?set POSTGRES_USER in .env}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env}
+      POSTGRES_DB: ${POSTGRES_DB:-prguard}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    # The §4 figures, passed as a file rather than as flags: a `command:` override replaces
+    # the entrypoint's own arguments, and getting that subtly wrong is how a cluster ends up
+    # running defaults while the file says otherwise.
+    command:
+      - postgres
+      - -c
+      - config_file=/etc/postgresql/postgresql.conf
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./deploy/postgres/postgresql.conf:/etc/postgresql/postgresql.conf:ro
+    networks:
+      - private
+    mem_limit: 180m
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 20s
+    logging: *logging
+
+  redis:
+    image: redis:7-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
+    restart: unless-stopped
+    command:
+      - redis-server
+      - /etc/redis/redis.conf
+    volumes:
+      - ./deploy/redis/redis.conf:/etc/redis/redis.conf:ro
+    networks:
+      - private
+    # Above `maxmemory` by enough to cover the allocator's overhead. Redis holds the queue,
+    # not the record: the durable copy of every job is in PostgreSQL, so a restart here costs
+    # the dispatcher one pass, not any work.
+    mem_limit: 64m
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    logging: *logging
+
+  # ------------------------------------------------------------- schema ---
+
+  migrate:
+    <<: *control-plane
+    # One-shot, and the thing both long-running services wait for. Running migrations from
+    # the API's startup would mean two processes racing to migrate the same database; running
+    # them by hand would mean a deploy that works until somebody forgets.
+    restart: "no"
+    command: ["alembic", "upgrade", "head"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    mem_limit: 128m
+
+  # ------------------------------------------------------- control plane ---
+
+  api:
+    <<: *control-plane
+    command:
+      - uvicorn
+      - --factory
+      - app.main:create_app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --workers
+      - "1"
+      - --no-access-log
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    # No port mapping. Nginx reaches it over the private network; the host does not.
+    expose:
+      - "8000"
+    mem_limit: 128m
+
+  worker:
+    <<: *control-plane
+    command: ["python", "-m", "app.worker.arq_worker"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    volumes:
+      # The one socket in this file. The worker starts the sandbox containers, so it needs
+      # the daemon; read-only because it never needs to push an image or write a volume, and
+      # a read-only socket is still an enormous privilege -- which is exactly why no other
+      # service gets one.
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      # Checkouts, wheel caches and dependency trees. A named volume rather than a bind, so
+      # the janitor's sweeps and the host's disk accounting are about one place.
+      - workspaces:/var/lib/prguard/workspaces
+    # The worker itself, not the sandbox it starts: the sandbox's own 256 MB cap is applied
+    # per container by the runner, and both have to fit at once.
+    mem_limit: 160m
+    # The worker holds no HTTP port, so the image's readiness check cannot apply to it.
+    # Liveness is the dispatcher heartbeat it writes to the database, which the API's
+    # readiness endpoint reads -- a worker that has stopped claiming shows up there.
+    healthcheck:
+      disable: true
+
+  # ------------------------------------------------------------- edge ---
+
+  nginx:
+    image: nginx:1.27-alpine@sha256:65645c7bb6a0661892a8b03b89d0743208a18dd2f3f17a54ef4b76fb8e2f2a10
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      # The only published ports in this file. 80 redirects; 443 serves.
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./deploy/nginx/prguard.conf:/etc/nginx/conf.d/default.conf:ro
+      - ./deploy/nginx/tls:/etc/nginx/tls:ro
+    networks:
+      - private
+    mem_limit: 32m
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD", "wget", "--quiet", "--spider", "http://127.0.0.1/health/live"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging: *logging
+
+networks:
+  private:
+    driver: bridge
+    # No external connectivity for the services on it beyond what Docker's NAT gives them
+    # outbound. There is no second network, so nothing can be reached from the host except
+    # through Nginx's published ports.
+    internal: false
+
+volumes:
+  postgres-data:
+  workspaces:
