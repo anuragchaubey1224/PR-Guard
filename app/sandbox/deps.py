@@ -14,21 +14,33 @@ without a wheel, are rejected as policy failures and reported by name. Both stag
 same image digest as the sandbox so the resulting binaries match its ABI.
 """
 
+import asyncio
+import contextlib
 import dataclasses
 import logging
+import os
 import pathlib
 import re
+import shutil
 import tomllib
+from collections.abc import AsyncIterator
 from typing import Final
 
 from packaging.requirements import InvalidRequirement
 from packaging.requirements import Requirement as Pep508Requirement
 
 from app.core.config import Settings
+from app.core.enums import SandboxPhase
 from app.core.exceptions import (
+    ConfigurationError,
+    DependencyMaterializationError,
+    RepositoryTooLargeError,
     UnsupportedEcosystemError,
     UnsupportedRequirementError,
+    WheelUnavailableError,
 )
+from app.core.ports import MaterializedDependencies
+from app.sandbox.docker_runner import DockerRunner, Mount, RunSpec
 
 logger = logging.getLogger(__name__)
 
@@ -326,3 +338,321 @@ def _deduplicate(requirements: list[DeclaredRequirement]) -> list[DeclaredRequir
         seen.add(identity)
         unique.append(requirement)
     return unique
+
+
+# ------------------------------------------------------------------------ stage a ---
+
+WHEELS_DIR: Final = "wheels"
+DEPS_DIR: Final = "deps"
+WHEELS_MOUNT: Final = "/wheels"
+DEPS_MOUNT: Final = "/deps"
+REQUIREMENTS_FILE: Final = "requirements.prguard.txt"
+REQUIREMENTS_MOUNT: Final = "/work/requirements.txt"
+
+CONTAINER_ENVIRONMENT: Final = {
+    # The root filesystem is read-only and the only writable place is the tmpfs, so pip is
+    # told where to put everything it would otherwise scatter through a home directory.
+    "HOME": "/tmp",  # noqa: S108
+    "PYTHONDONTWRITEBYTECODE": "1",
+    "PYTHONPYCACHEPREFIX": "/tmp",  # noqa: S108
+    "PIP_DISABLE_PIP_VERSION_CHECK": "1",
+    "PIP_NO_CACHE_DIR": "1",
+    "PIP_NO_INPUT": "1",
+    # pip prints a warning about running as a uid with no passwd entry, which is exactly what
+    # a container running as the host's user is. The warning is noise in every captured log.
+    "PIP_ROOT_USER_ACTION": "ignore",
+}
+
+_UNSATISFIED: Final = re.compile(
+    r"satisfies the requirement (?P<name>[A-Za-z0-9._-]+)[^(]*"
+    r"\(from versions: (?P<versions>[^)]*)\)",
+    flags=re.IGNORECASE,
+)
+"""pip's one line that carries both the package and whether it exists.
+
+The name and the version list are on the same line; "No matching distribution found for X"
+arrives on the next one and adds nothing this does not already have. Reading the pair
+together is what makes the distinction possible -- matching them on separate lines was the
+first attempt, and it never fired once.
+"""
+
+
+def _download_command(requires_hashes: bool) -> tuple[str, ...]:
+    """Stage A's command, built here so a test can assert the flags that matter.
+
+    `--only-binary=:all:` is the whole security argument for giving this stage a network. A
+    wheel is unpacked, never executed: no `setup.py` runs, no build backend is invoked, and
+    nothing the repository wrote gets a turn. Drop that flag and this becomes a networked
+    container running untrusted code, which is the one thing the design exists to prevent.
+    """
+    command = [
+        "python",
+        "-m",
+        "pip",
+        "download",
+        "--only-binary=:all:",
+        "--no-build-isolation",
+        "--dest",
+        WHEELS_MOUNT,
+        "--requirement",
+        REQUIREMENTS_MOUNT,
+    ]
+    if requires_hashes:
+        # pip infers this from the file, but saying it means a manifest that lost its hashes
+        # between validation and here fails rather than quietly installing unverified wheels.
+        command.append("--require-hashes")
+    return tuple(command)
+
+
+def sdist_only_packages(output: str) -> list[str]:
+    """Which packages pip refused for having no wheel, read out of its own message.
+
+    pip refuses a package that does not exist and one published only as a source distribution
+    with the same sentence. What separates them is the version list printed alongside:
+    `(from versions: none)` means there is no such package, while a real list means the
+    package is there and `--only-binary` turned every release of it down.
+
+    Reading error text is unpleasant. The alternative is a second networked query against the
+    index to ask which formats exist, which is more moving parts and another thing to get
+    wrong, for a message that is only ever shown to a person.
+    """
+    offending: list[str] = []
+    for match in _UNSATISFIED.finditer(output):
+        if match.group("versions").strip().lower() in {"none", ""}:
+            continue
+        offending.append(match.group("name"))
+    return offending
+
+
+def _refuse_download(output: str) -> None:
+    """Turn a failed download into the most specific refusal the output supports."""
+    offending = sdist_only_packages(output)
+    if offending:
+        raise WheelUnavailableError(
+            "a dependency is published only as a source distribution, which cannot be "
+            "installed without executing it",
+            context={"packages": sorted(set(offending))},
+        )
+    raise DependencyMaterializationError(
+        "the dependency download failed", context={"output": output[-2000:]}
+    )
+
+
+# ------------------------------------------------------------------------ stage b ---
+
+
+def _install_command() -> tuple[str, ...]:
+    """Stage B's command. Offline, by construction rather than by configuration.
+
+    `--no-index` and `--find-links` together mean there is nowhere to fetch from even if the
+    container had a network, and it does not. Installing into `--target` rather than a virtual
+    environment keeps the result a plain directory the sandbox can mount read-only.
+
+    Deliberately *not* `--no-deps`. Stage A downloads the whole resolved set, transitive
+    packages included, and this stage resolves against that directory: with `--no-deps` only
+    the declared names get installed and the sandbox fails on the first transitive import.
+    That was the first version of this command, and `import requests` in the sandbox answered
+    `No module named 'urllib3'`.
+    """
+    return (
+        "python",
+        "-m",
+        "pip",
+        "install",
+        "--no-index",
+        f"--find-links={WHEELS_MOUNT}",
+        "--target",
+        DEPS_MOUNT,
+        "--no-build-isolation",
+        "--requirement",
+        REQUIREMENTS_MOUNT,
+    )
+
+
+class DependencyStages:
+    """Stage A and Stage B, and the directories they write to.
+
+    Holds the runner rather than the Docker client: everything that talks to the daemon goes
+    through one module, and this is one of its callers.
+
+    Both stages are trusted. Stage A has a network and runs pip over untrusted *data*; Stage B
+    runs the same pip with no network at all. Neither ever executes code the repository wrote,
+    which is what the wheels-only rule buys and the only reason a networked stage is
+    acceptable at all.
+    """
+
+    def __init__(self, settings: Settings, runner: DockerRunner) -> None:
+        self._settings = settings
+        self._runner = runner
+
+    @staticmethod
+    def _host_user() -> str:
+        """Run the dependency stages as whoever owns the workspace.
+
+        Not the image's fixed sandbox uid: these two stages write to bind-mounted host
+        directories, and a container writing as 10001 leaves files the worker cannot read or
+        delete. The untrusted stage keeps the fixed uid, because it only ever reads.
+        """
+        return f"{os.getuid()}:{os.getgid()}"
+
+    def _image(self) -> str:
+        image = self._settings.deps_image
+        if not image:
+            raise ConfigurationError("no dependency image is configured")
+        return image
+
+    async def download(
+        self,
+        *,
+        requirements_file: pathlib.Path,
+        wheels: pathlib.Path,
+        job_id: str,
+        requires_hashes: bool,
+    ) -> None:
+        """Stage A: fetch every wheel, with a network and without running anything."""
+        result = await self._runner.run(
+            RunSpec(
+                image=self._image(),
+                command=_download_command(requires_hashes),
+                job_id=job_id,
+                phase=SandboxPhase.DEPENDENCY_DOWNLOAD,
+                timeout_seconds=self._settings.wheel_download_timeout_seconds,
+                mounts=(
+                    Mount(source=str(wheels), target=WHEELS_MOUNT, read_only=False),
+                    Mount(source=str(requirements_file), target=REQUIREMENTS_MOUNT),
+                ),
+                environment=CONTAINER_ENVIRONMENT,
+                working_dir="/work",
+                user=self._host_user(),
+            )
+        )
+        if result.timed_out:
+            raise DependencyMaterializationError(
+                "the dependency download ran out of time",
+                context={"timeout_seconds": self._settings.wheel_download_timeout_seconds},
+            )
+        if not result.succeeded:
+            _refuse_download(result.stdout + "\n" + result.stderr)
+
+    async def install(
+        self,
+        *,
+        requirements_file: pathlib.Path,
+        wheels: pathlib.Path,
+        deps: pathlib.Path,
+        job_id: str,
+    ) -> None:
+        """Stage B: install those wheels into a plain directory, with no network."""
+        result = await self._runner.run(
+            RunSpec(
+                image=self._image(),
+                command=_install_command(),
+                job_id=job_id,
+                phase=SandboxPhase.DEPENDENCY_INSTALL,
+                timeout_seconds=self._settings.deps_install_timeout_seconds,
+                mounts=(
+                    Mount(source=str(wheels), target=WHEELS_MOUNT),
+                    Mount(source=str(deps), target=DEPS_MOUNT, read_only=False),
+                    Mount(source=str(requirements_file), target=REQUIREMENTS_MOUNT),
+                ),
+                environment=CONTAINER_ENVIRONMENT,
+                working_dir="/work",
+                user=self._host_user(),
+            )
+        )
+        if result.timed_out:
+            raise DependencyMaterializationError(
+                "the dependency install ran out of time",
+                context={"timeout_seconds": self._settings.deps_install_timeout_seconds},
+            )
+        if not result.succeeded:
+            raise DependencyMaterializationError(
+                "the dependency install failed",
+                context={"output": (result.stdout + "\n" + result.stderr)[-2000:]},
+            )
+
+    @contextlib.asynccontextmanager
+    async def materialize(
+        self, *, export_root: str, job_id: str
+    ) -> AsyncIterator[MaterializedDependencies]:
+        """Validate, download, install, and clean up afterwards.
+
+        A repository that declares nothing gets an empty directory rather than no directory.
+        An empty entry on `PYTHONPATH` is simpler for everything downstream than a path that
+        is sometimes absent, and it means the sandbox's command never varies.
+        """
+        root = pathlib.Path(self._settings.workspace_root) / job_id
+        wheels = root / WHEELS_DIR
+        deps = root / DEPS_DIR
+        requirements_file = root / REQUIREMENTS_FILE
+
+        try:
+            await asyncio.to_thread(_make_private_directory, wheels)
+            await asyncio.to_thread(_make_private_directory, deps)
+
+            declared = await asyncio.to_thread(
+                validate_requirements, pathlib.Path(export_root), self._settings
+            )
+            if declared.requirements:
+                await asyncio.to_thread(
+                    requirements_file.write_text, declared.as_requirements_file()
+                )
+                await self.download(
+                    requirements_file=requirements_file,
+                    wheels=wheels,
+                    job_id=job_id,
+                    requires_hashes=declared.requires_hashes,
+                )
+                await self._check_wheel_size(wheels)
+                await self.install(
+                    requirements_file=requirements_file,
+                    wheels=wheels,
+                    deps=deps,
+                    job_id=job_id,
+                )
+
+            installed = await asyncio.to_thread(_measure, deps)
+            logger.info(
+                "dependencies materialized",
+                extra={
+                    "job_id": job_id,
+                    "declared": len(declared.requirements),
+                    "packages": installed[0],
+                    "bytes": installed[1],
+                },
+            )
+            yield MaterializedDependencies(
+                deps_path=str(deps), package_count=installed[0], total_bytes=installed[1]
+            )
+        finally:
+            for directory in (wheels, deps):
+                await asyncio.to_thread(shutil.rmtree, directory, ignore_errors=True)
+            await asyncio.to_thread(requirements_file.unlink, True)
+
+    async def _check_wheel_size(self, wheels: pathlib.Path) -> None:
+        """Measured after the download, which is the only moment it can be.
+
+        pip is not told a byte budget -- it has no such option -- so the cap is enforced by
+        refusing to go on rather than by stopping the download part-way. The download timeout
+        is what bounds the damage in the meantime.
+        """
+        _count, total = await asyncio.to_thread(_measure, wheels)
+        if total > self._settings.wheel_cache_max_bytes:
+            raise RepositoryTooLargeError(
+                "the downloaded wheels are larger than the cache cap allows",
+                context={"bytes": total, "limit": self._settings.wheel_cache_max_bytes},
+            )
+
+
+def _make_private_directory(path: pathlib.Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    path.chmod(0o700)
+
+
+def _measure(directory: pathlib.Path) -> tuple[int, int]:
+    """How many top-level entries a directory holds, and how many bytes in all."""
+    if not directory.is_dir():
+        return 0, 0
+    entries = len([p for p in directory.iterdir() if not p.name.startswith(".")])
+    total = sum(p.stat().st_size for p in directory.rglob("*") if p.is_file())
+    return entries, total

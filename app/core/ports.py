@@ -126,3 +126,32 @@ class SourceFetcher(Protocol):
     ) -> AbstractAsyncContextManager[Checkout]:
         """Fetch `sha` and yield a clean export of it, removed when the block ends."""
         ...
+
+
+@dataclasses.dataclass(frozen=True, slots=True)
+class MaterializedDependencies:
+    """An installed dependency tree, ready to be mounted read-only.
+
+    `deps_path` is a directory of installed packages, not a virtual environment and not a
+    cache: the sandbox gets it on `PYTHONPATH` and never runs a package manager. It exists
+    even when nothing was declared, because an empty directory on `PYTHONPATH` is simpler for
+    everything downstream than a path that is sometimes absent.
+    """
+
+    deps_path: str
+    package_count: int
+    total_bytes: int
+
+
+class DependencyMaterializer(Protocol):
+    """Somewhere to turn declared dependencies into an installed tree.
+
+    A context manager for the same reason `SourceFetcher` is one: what it produces is a
+    directory on a host with a finite disk.
+    """
+
+    def materialize(
+        self, *, export_root: str, job_id: str
+    ) -> AbstractAsyncContextManager[MaterializedDependencies]:
+        """Validate, download and install, or refuse with the reason and the package."""
+        ...
