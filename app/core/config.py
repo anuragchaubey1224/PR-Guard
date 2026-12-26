@@ -80,6 +80,8 @@ class Settings(BaseSettings):
 
     # ----------------------------------------------------------------- database ---
     database_url: str = "postgresql+asyncpg://prguard:prguard@localhost:5432/prguard"
+    database_pool_size: PositiveInt = 5
+    database_pool_timeout_seconds: PositiveFloat = 10.0
 
     # -------------------------------------------------------------------- redis ---
     redis_url: str = "redis://localhost:6379/0"
