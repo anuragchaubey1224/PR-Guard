@@ -216,6 +216,36 @@ class TestAgainstTheRealInterpreter:
         )
         return {name for name in result.stdout.strip().split(",") if name}
 
+    def test_every_module_can_actually_be_imported(self) -> None:
+        """The cheapest possible breakage, and the one static checks walk straight past.
+
+        Neither ruff nor mypy imports a module, so anything that fails at import time -- a
+        model whose field constraints the validation engine refuses to compile, for one --
+        passes both and then fails on the first request. One subprocess, because importing
+        every layer in this one would defeat the surface checks above.
+        """
+        modules = tuple(sorted(_modules_under("app")))
+        script = (
+            "import importlib\n"
+            "failed = []\n"
+            f"for name in {modules!r}:\n"
+            "    try:\n"
+            "        importlib.import_module(name)\n"
+            "    except Exception as error:\n"
+            "        failed.append(f'{name}: {type(error).__name__}: {error}')\n"
+            "print('\\n'.join(failed))\n"
+        )
+        # argv is fully controlled here and no shell is involved.
+        result = subprocess.run(  # noqa: S603
+            [sys.executable, "-c", script],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=120,
+            check=True,
+        )
+        assert result.stdout.strip() == "", f"modules failed to import:\n{result.stdout}"
+
     def test_api_surface_stays_light(self) -> None:
         # The whole surface, not just the entry module: until main.py registers routers,
         # importing app.main alone would prove nothing about the route modules.
