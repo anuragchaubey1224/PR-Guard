@@ -487,3 +487,131 @@ class TestTheRetentionPassCanBeRun:
         source = (PROJECT_ROOT / "app/db/retention.py").read_text()
         assert "reached_batch_limit" in source.split("def main")[1]
         assert "SystemExit" in source.split("def main")[1]
+
+
+# ------------------------------------------------------------------ the edge ---
+
+NGINX_CONF = PROJECT_ROOT / "deploy" / "nginx" / "prguard.conf"
+
+LOCATION = re.compile(r"^\s*location\s+(=\s+)?(\^~\s+)?(\S+)\s*\{", re.MULTILINE)
+
+
+def nginx() -> str:
+    return NGINX_CONF.read_text()
+
+
+class TestOnlyThreePathsReachTheApplication:
+    """The surface, stated as a set.
+
+    Everything that reaches the application is a request somebody intended. A scanner's
+    `/admin`, `/.env` or `/wp-login.php` gets a 404 from nginx and never becomes a Python
+    frame -- which on a host with 90 MB for the API is a capacity decision as much as a
+    security one.
+    """
+
+    def test_the_proxied_locations_are_exactly_the_api_and_the_two_health_paths(self) -> None:
+        proxied = {
+            match.group(3)
+            for match in LOCATION.finditer(nginx())
+            if "proxy_pass" in _block_after(nginx(), match.end())
+        }
+
+        assert proxied == {"/webhooks/github", "/health/live", "/health/ready"}
+
+    def test_each_one_is_an_exact_match_rather_than_a_prefix(self) -> None:
+        """`location /webhooks/` would also accept `/webhooks/github/../../anything`.
+
+        A prefix match is how a config that looks like an allowlist stops being one.
+        """
+        for match in LOCATION.finditer(nginx()):
+            path = match.group(3)
+            if path in {"/webhooks/github", "/health/live", "/health/ready"}:
+                assert match.group(1), f"{path} is matched by prefix, not exactly"
+
+    def test_everything_else_is_refused_without_reaching_python(self) -> None:
+        catch_all = [match for match in LOCATION.finditer(nginx()) if match.group(3) == "/"]
+        assert catch_all, "there is no catch-all location"
+        for match in catch_all:
+            block = _block_after(nginx(), match.end())
+            assert "proxy_pass" not in block
+            assert "return 404" in block or "return 301" in block
+
+    def test_the_webhook_accepts_nothing_but_a_post(self) -> None:
+        block = _location_block("/webhooks/github")
+        assert "limit_except POST" in block
+
+
+class TestTheBodyLimitMatchesTheApplication:
+    def test_nginx_refuses_what_the_application_would_refuse(self) -> None:
+        """Both 2 MiB. A larger limit here would have nginx buffer a payload the application
+        then rejects; a smaller one would reject deliveries the application would accept, and
+        GitHub would show a delivery failure for a request that never arrived."""
+        from app.core.config import Settings
+
+        configured = Settings(_env_file=None).max_webhook_body_bytes
+        assert configured == 2 * 1024 * 1024
+        assert "client_max_body_size 2m;" in nginx()
+
+    def test_a_slow_client_cannot_hold_a_connection_open(self) -> None:
+        for directive in ("client_body_timeout", "client_header_timeout"):
+            assert directive in nginx(), f"{directive} is not set"
+
+
+class TestRateLimiting:
+    def test_the_limit_is_keyed_on_something_the_caller_cannot_set(self) -> None:
+        """`binary_remote_addr`, not a forwarded header.
+
+        A header is whatever the sender wrote. A limit keyed on it is not a limit, and worse,
+        it looks like one.
+        """
+        zones = re.findall(r"limit_req_zone\s+(\S+)", nginx())
+        assert zones, "no rate limit is defined"
+        for key in zones:
+            assert key == "$binary_remote_addr", f"a limit keyed on {key}"
+
+    def test_every_proxied_location_is_limited(self) -> None:
+        for path in ("/webhooks/github", "/health/live", "/health/ready"):
+            assert "limit_req zone=" in _location_block(path), f"{path} has no rate limit"
+
+    def test_concurrent_connections_are_capped(self) -> None:
+        assert "limit_conn conn" in nginx()
+
+
+class TestTls:
+    def test_only_the_current_protocols_are_offered(self) -> None:
+        """1.0 and 1.1 are withdrawn and GitHub has not needed them for years. Leaving them
+        on weakens every connection to serve no client."""
+        protocols = re.search(r"ssl_protocols\s+([^;]+);", nginx())
+        assert protocols is not None
+        assert set(protocols.group(1).split()) == {"TLSv1.2", "TLSv1.3"}
+
+    def test_plain_http_only_redirects_or_answers_the_renewal_challenge(self) -> None:
+        http_block = nginx().split("listen 443", 1)[0]
+        assert "return 301 https://" in http_block
+        assert "acme-challenge" in http_block
+
+    def test_the_transport_is_pinned_for_returning_callers(self) -> None:
+        assert "Strict-Transport-Security" in nginx()
+
+    def test_nothing_announces_the_stack(self) -> None:
+        assert "server_tokens off;" in nginx()
+
+
+def _block_after(text: str, start: int) -> str:
+    """The body of the block whose opening brace is just before `start`."""
+    depth = 1
+    index = start
+    while index < len(text) and depth:
+        if text[index] == "{":
+            depth += 1
+        elif text[index] == "}":
+            depth -= 1
+        index += 1
+    return text[start:index]
+
+
+def _location_block(path: str) -> str:
+    for match in LOCATION.finditer(nginx()):
+        if match.group(3) == path:
+            return _block_after(nginx(), match.end())
+    raise AssertionError(f"no location for {path}")
