@@ -1,0 +1,223 @@
+name: Deploy
+
+# Manual, and only ever from `main`. A deployment that fires on every push to a branch is a
+# deployment somebody triggers by accident; this one is a decision with a name attached.
+on:
+  workflow_dispatch:
+    inputs:
+      confirm:
+        description: Type the environment name to deploy
+        required: true
+        type: choice
+        options: [production]
+
+concurrency:
+  # Never cancelled. Half a deployment is worse than a late one: the migration may have run.
+  group: deploy-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+  packages: write
+
+env:
+  UV_LOCKED: "1"
+  REGISTRY: ghcr.io
+  CONTROL_IMAGE: ghcr.io/${{ github.repository }}/control
+  SANDBOX_IMAGE: ghcr.io/${{ github.repository }}/sandbox
+
+jobs:
+  # The same gate as CI, run again against the exact commit being deployed. CI having passed
+  # on this SHA earlier is not the same claim: a dependency can have been yanked, and the
+  # cost of finding out here instead of on the host is one runner-minute.
+  verify:
+    name: verify the commit
+    runs-on: ubuntu-latest
+    steps:
+      - name: Refuse to deploy anything but main
+        if: github.ref != 'refs/heads/main'
+        run: |
+          echo "deployments run from main; this is ${{ github.ref }}" >&2
+          exit 1
+
+      - name: Check out the commit
+        uses: actions/checkout@v5
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v7
+        with:
+          enable-cache: true
+
+      - name: Install locked dependencies
+        run: uv sync --all-groups
+
+      - name: Lint, types and unit tests
+        run: |
+          uv run ruff check app tests
+          uv run ruff format --check app tests
+          uv run mypy
+          uv run pytest -m unit
+
+  # Built here, never on the host. A build on a 1 GB box competes with the services for the
+  # memory they were budgeted, and buildkit's cache is the largest thing that would ever
+  # land on that disk.
+  build:
+    name: build and push images
+    needs: verify
+    runs-on: ubuntu-latest
+    outputs:
+      control-digest: ${{ steps.control.outputs.digest }}
+      sandbox-digest: ${{ steps.sandbox.outputs.digest }}
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@v5
+
+      - name: Set up buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Sign in to the registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build the control plane
+        id: control
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: Dockerfile
+          # The host is amd64. Building for both would double the build for an architecture
+          # nothing runs.
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.CONTROL_IMAGE }}:${{ github.sha }}
+          # Cached in the registry rather than on the runner: a fresh runner every time means
+          # a local cache is always cold.
+          cache-from: type=registry,ref=${{ env.CONTROL_IMAGE }}:cache
+          cache-to: type=registry,ref=${{ env.CONTROL_IMAGE }}:cache,mode=max
+          provenance: true
+          sbom: true
+
+      - name: Build the sandbox
+        id: sandbox
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: app/sandbox/Dockerfile.sandbox
+          target: sandbox
+          platforms: linux/amd64
+          push: true
+          tags: ${{ env.SANDBOX_IMAGE }}:${{ github.sha }}
+          cache-from: type=registry,ref=${{ env.SANDBOX_IMAGE }}:cache
+          cache-to: type=registry,ref=${{ env.SANDBOX_IMAGE }}:cache,mode=max
+          provenance: true
+          sbom: true
+
+      - name: Record the digests
+        run: |
+          echo "control ${{ steps.control.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "sandbox ${{ steps.sandbox.outputs.digest }}" >> "$GITHUB_STEP_SUMMARY"
+
+  deploy:
+    name: deploy to the host
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production
+    steps:
+      - name: Check out the commit
+        uses: actions/checkout@v5
+
+      - name: Open an SSH session
+        uses: webfactory/ssh-agent@v0.9.1
+        with:
+          ssh-private-key: ${{ secrets.DEPLOY_SSH_KEY }}
+
+      - name: Trust the host key
+        run: |
+          # Pinned, not discovered. Disabling strict host key checking would accept whatever
+          # answers on that address, which is the whole of what SSH protects against.
+          mkdir -p ~/.ssh
+          echo "${{ secrets.DEPLOY_KNOWN_HOSTS }}" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Send the deployment files
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          # Only what the host runs: the compose file and the service configuration. No
+          # source, because the source is in the images, and no `.env` -- that file lives on
+          # the host and is never written from here.
+          rsync --archive --delete --compress \
+            docker-compose.yml deploy \
+            "${USER}@${HOST}:/opt/prguard/"
+
+      - name: Pin the images by digest
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          USER: ${{ secrets.DEPLOY_USER }}
+          CONTROL: ${{ env.CONTROL_IMAGE }}@${{ needs.build.outputs.control-digest }}
+          SANDBOX: ${{ env.SANDBOX_IMAGE }}@${{ needs.build.outputs.sandbox-digest }}
+        run: |
+          # By digest, not by tag. The tag is this SHA and would be enough today, but a tag
+          # can be overwritten and a digest cannot: what is deployed is exactly what was
+          # built and tested in the previous job.
+          #
+          # Written to a separate file rather than into `.env`, so a deployment can never
+          # clobber the host's credentials.
+          ssh "${USER}@${HOST}" "cat > /opt/prguard/.env.images" <<EOF
+          PRGUARD_IMAGE=${CONTROL}
+          PRGUARD_SANDBOX_IMAGE=${SANDBOX}
+          EOF
+
+      - name: Pull, migrate, and start
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          ssh "${USER}@${HOST}" bash -euo pipefail <<'REMOTE'
+          cd /opt/prguard
+
+          # Pull first, so the containers are not stopped before the images are on the host.
+          # A failed pull then costs nothing; a failed pull after `down` is an outage.
+          docker compose --env-file .env --env-file .env.images pull --quiet
+
+          # Migrations before the new code, as their own step. `up` would start the API and
+          # the worker against whichever schema happened to be there.
+          docker compose --env-file .env --env-file .env.images run --rm migrate
+
+          docker compose --env-file .env --env-file .env.images up -d --remove-orphans
+          REMOTE
+
+      - name: Verify readiness
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          # Readiness, from inside the host, against the endpoint that actually checks the
+          # database and Redis. A deployment is not finished because the containers started:
+          # a container can be running and unable to reach anything it needs.
+          ssh "${USER}@${HOST}" bash -euo pipefail <<'REMOTE'
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent --max-time 5 http://127.0.0.1/health/ready; then
+              echo
+              echo "ready after ${attempt} attempt(s)"
+              exit 0
+            fi
+            sleep 2
+          done
+          echo "the deployment never became ready" >&2
+          docker compose --env-file .env --env-file .env.images ps
+          docker compose --env-file .env --env-file .env.images logs --tail 50 api worker
+          exit 1
+          REMOTE
+
+      - name: Report what is running
+        if: always()
+        env:
+          HOST: ${{ secrets.DEPLOY_HOST }}
+          USER: ${{ secrets.DEPLOY_USER }}
+        run: |
+          ssh "${USER}@${HOST}" "cat /opt/prguard/.env.images" >> "$GITHUB_STEP_SUMMARY"

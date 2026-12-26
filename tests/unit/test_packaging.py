@@ -615,3 +615,164 @@ def _location_block(path: str) -> str:
         if match.group(3) == path:
             return _block_after(nginx(), match.end())
     raise AssertionError(f"no location for {path}")
+
+
+# --------------------------------------------------------------- the pipeline ---
+
+DEPLOY_WORKFLOW = PROJECT_ROOT / ".github" / "workflows" / "deploy.yml"
+
+
+def workflow() -> dict[str, Any]:
+    parsed: dict[str, Any] = yaml.safe_load(DEPLOY_WORKFLOW.read_text())
+    return parsed
+
+
+def workflow_text() -> str:
+    return DEPLOY_WORKFLOW.read_text()
+
+
+class TestADeploymentIsADecision:
+    def test_nothing_deploys_on_a_push(self) -> None:
+        """A deployment that fires on every push is one somebody triggers by accident."""
+        # PyYAML reads the bare key `on` as the boolean True, which is YAML 1.1 behaviour;
+        # GitHub's parser reads it as the string "on". Both are checked so this passes
+        # whichever the key turns out to be, rather than depending on a quirk.
+        parsed = workflow()
+        triggers = parsed.get("on", parsed.get(True))  # type: ignore[call-overload]
+
+        assert triggers is not None, "the workflow declares no triggers at all"
+        assert set(triggers) == {"workflow_dispatch"}
+
+    def test_it_refuses_to_run_from_anywhere_but_main(self) -> None:
+        assert "github.ref != 'refs/heads/main'" in workflow_text()
+
+    def test_a_deployment_in_progress_is_never_cancelled(self) -> None:
+        """Half a deployment is worse than a late one: the migration may have run."""
+        assert workflow()["concurrency"]["cancel-in-progress"] is False
+
+
+class TestTheCommitIsVerifiedAgain:
+    def test_the_gate_runs_against_the_commit_being_deployed(self) -> None:
+        """CI having passed on this SHA earlier is a different claim: a dependency can have
+        been yanked since. One runner-minute, rather than finding out on the host."""
+        steps = _steps("verify")
+        commands = " ".join(step.get("run", "") for step in steps)
+
+        for gate in ("ruff check", "mypy", "pytest -m unit"):
+            assert gate in commands, f"the deployment does not run {gate}"
+
+    def test_building_waits_for_it(self) -> None:
+        assert workflow()["jobs"]["build"]["needs"] == "verify"
+
+    def test_deploying_waits_for_the_build(self) -> None:
+        assert workflow()["jobs"]["deploy"]["needs"] == "build"
+
+
+class TestImagesAreBuiltOffTheHost:
+    def test_the_host_is_never_asked_to_build(self) -> None:
+        """A build on a 1 GB box competes with the services for the memory they were
+        budgeted, and buildkit's cache is the largest thing that would ever touch that disk.
+        """
+        remote = " ".join(step.get("run", "") for step in _steps("deploy"))
+
+        assert "docker build" not in remote
+        assert "compose build" not in remote
+        assert "docker compose" in remote
+        assert "pull" in remote
+
+    def test_both_images_are_built(self) -> None:
+        built = {
+            step["with"]["file"]
+            for step in _steps("build")
+            if step.get("uses", "").startswith("docker/build-push-action")
+        }
+
+        assert built == {"Dockerfile", "app/sandbox/Dockerfile.sandbox"}
+
+    def test_what_is_deployed_is_named_by_digest(self) -> None:
+        """A tag can be overwritten; a digest cannot. What runs is exactly what was built and
+        tested in the previous job."""
+        assert "outputs.control-digest" in workflow_text()
+        assert "outputs.sandbox-digest" in workflow_text()
+        assert "PRGUARD_IMAGE=${CONTROL}" in workflow_text()
+
+
+class TestTheHostsSecretsAreNeverWrittenFromCi:
+    def test_the_deployment_writes_only_the_image_file(self) -> None:
+        """`.env` lives on the host and holds every credential. A pipeline that wrote it
+        could lose them in a failed run, and would have to hold them to write it."""
+        remote = " ".join(step.get("run", "") for step in _steps("deploy"))
+
+        assert ".env.images" in remote
+        assert "> /opt/prguard/.env\n" not in remote
+        assert "cat > .env\n" not in remote
+
+    def test_no_source_is_copied_to_the_host(self) -> None:
+        """The source is in the images. A host with a copy of the tree is a host where the
+        running code and the files on disk can disagree."""
+        rsync = next(step for step in _steps("deploy") if "rsync" in step.get("run", ""))
+
+        assert " app " not in rsync["run"]
+        assert "docker-compose.yml deploy" in rsync["run"]
+
+    def test_the_host_key_is_pinned(self) -> None:
+        """`StrictHostKeyChecking=no` would accept whatever answers on that address, which is
+        the whole of what SSH protects against."""
+        text = workflow_text()
+
+        assert "DEPLOY_KNOWN_HOSTS" in text
+        assert "StrictHostKeyChecking=no" not in text
+
+
+class TestMigrationsRunBeforeTheNewCode:
+    def test_they_are_their_own_step(self) -> None:
+        """`up` alone would start the API and the worker against whichever schema was there."""
+        remote = next(
+            step for step in _steps("deploy") if "run --rm migrate" in step.get("run", "")
+        )
+        run = remote["run"]
+
+        assert run.index("run --rm migrate") < run.index("up -d")
+
+    def test_the_images_are_pulled_before_anything_stops(self) -> None:
+        """A failed pull then costs nothing. A failed pull after the containers are down is
+        an outage."""
+        remote = next(step for step in _steps("deploy") if "pull --quiet" in step.get("run", ""))
+        run = remote["run"]
+
+        assert run.index("pull --quiet") < run.index("run --rm migrate")
+
+
+class TestADeploymentIsNotFinishedUntilItIsReady:
+    def test_readiness_is_checked_rather_than_assumed(self) -> None:
+        """A container can be running and unable to reach anything it needs."""
+        remote = " ".join(step.get("run", "") for step in _steps("deploy"))
+
+        assert "/health/ready" in remote
+        assert "exit 1" in remote
+
+    def test_a_failure_reports_what_the_services_said(self) -> None:
+        remote = " ".join(step.get("run", "") for step in _steps("deploy"))
+
+        assert "logs --tail" in remote
+
+
+class TestRollbackIsDocumented:
+    def test_the_procedure_exists(self) -> None:
+        guide = (PROJECT_ROOT / "deploy" / "README.md").read_text()
+
+        assert "## Rollback" in guide
+        assert ".env.images" in guide
+
+    def test_it_says_what_does_not_roll_back(self) -> None:
+        """The schema. A rollback that quietly assumed otherwise would be a rollback that
+        starts old code against a new database."""
+        guide = (PROJECT_ROOT / "deploy" / "README.md").read_text()
+
+        assert "backward compatible" in guide
+        assert "downgrade" in guide
+
+
+def _steps(job: str) -> list[dict[str, Any]]:
+    steps: list[dict[str, Any]] = workflow()["jobs"][job]["steps"]
+    return steps
