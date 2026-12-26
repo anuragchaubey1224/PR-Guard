@@ -8,6 +8,8 @@ are needed, because a flag silently renamed between SDK versions passes here and
 
 import asyncio
 import dataclasses
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -43,6 +45,11 @@ class FakeContainer:
         self._stderr = stderr
         self._status_code = status_code
         self.attrs: dict[str, Any] = {"State": {"OOMKilled": oom}}
+        # An event rather than a sleep. `asyncio.to_thread` threads are waited on at
+        # interpreter shutdown, so a fake that sleeps thirty seconds adds thirty seconds to
+        # the fast tier long after its test has passed. Killing the container is also what
+        # ends the wait in reality.
+        self._finished = threading.Event()
         self._hangs = hangs
         self.started = False
         self.killed = False
@@ -53,11 +60,9 @@ class FakeContainer:
 
     def wait(self) -> dict[str, int]:
         if self._hangs:
-            # Blocks the worker thread the way a real long-running container would, so the
-            # timeout has something to interrupt.
-            import time
-
-            time.sleep(30)
+            # Blocks the worker thread the way a long-running container would, until the
+            # runner kills it or the safety bound expires.
+            self._finished.wait(timeout=5.0)
         return {"StatusCode": self._status_code}
 
     def logs(self, *, stdout: bool, stderr: bool, stream: bool, follow: bool) -> Any:
@@ -68,12 +73,14 @@ class FakeContainer:
 
     def kill(self) -> None:
         self.killed = True
+        self._finished.set()
 
     def reload(self) -> None:
         pass
 
     def remove(self, **kwargs: Any) -> None:
         self.removed_with = kwargs
+        self._finished.set()
 
 
 class FakeContainers:
@@ -407,9 +414,7 @@ class TestTheSlot:
                 nonlocal running, peak
                 running += 1
                 peak = max(peak, running)
-                import time
-
-                time.sleep(0.05)
+                time.sleep(0.02)
                 running -= 1
                 return {"StatusCode": 0}
 
