@@ -120,6 +120,8 @@ class Settings(BaseSettings):
     checkout_timeout_seconds: PositiveFloat = 120.0
 
     # ------------------------------------------------------------- dependencies ---
+    max_requirements: PositiveInt = 200
+    max_requirements_bytes: PositiveInt = 65_536
     wheel_download_timeout_seconds: PositiveFloat = 300.0
     wheel_cache_max_bytes: PositiveInt = 262_144_000
     deps_install_timeout_seconds: PositiveFloat = 180.0
