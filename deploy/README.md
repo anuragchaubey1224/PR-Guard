@@ -88,3 +88,46 @@ docker compose --env-file .env --env-file .env.images logs --tail 100 worker
 free -m                              # against the §4 budget: ~705 MB control plane
 docker ps --filter label=prguard.owner=prguard   # sandboxes; should be empty between jobs
 ```
+
+## Measured cost
+
+§4 of the design budgeted this host from estimates made before any of it existed. These are
+measurements, from `tests/docker/test_soak.py`:
+
+```sh
+PRGUARD_SOAK=1 uv run pytest tests/docker/test_soak.py -m docker -s
+```
+
+Ten reviews in a row, alternating a passing suite with a failing-then-repaired one, against a
+real PostgreSQL and a real Docker daemon with the model and GitHub replaced by scripts.
+
+| What | Measured | §4's estimate |
+|---|---:|---:|
+| Review with a passing suite (median) | 2.3 s | — |
+| Review with a verified repair (median) | 4.6 s | — |
+| Slowest of ten | 5.0 s | — |
+| Worker process, peak resident | 177 MiB | 120 MB idle |
+| Resident growth over eight settled runs | 0.0 MiB | — |
+| Containers left after ten runs | 0 | 0 |
+| Workspace directories left after ten runs | 0 | 0 |
+| File descriptors, once settled | flat at 104 | — |
+
+Two things the table does not say, and both matter:
+
+**The 177 MiB is not the worker's deployment footprint.** It is the peak resident set of a
+*pytest* process that also holds the test harness, the fixtures and a second database pool.
+The compose file gives the worker 160 MB, and the figure to check against that is the
+container's own, from `docker stats` on the host — not this one. What this number does
+establish is the shape: the agent graph, the Docker client and one sandbox's worth of
+captured output fit in something under 200 MiB, and that is the part §4's 120 MB estimate
+understated.
+
+**The durations are from a developer's machine, not the host.** arm64, local SSD, an idle
+CPU. The deployment host is a shared amd64 instance; expect these to be slower there, and
+expect the dependency stage -- which this soak replaces with an empty tree -- to dominate any
+real pull request that declares dependencies.
+
+What the soak does establish without qualification is the part that no amount of host
+difference changes: nothing grows. Zero resident growth across eight settled runs, zero
+containers, zero directories, flat descriptors. A per-job leak of any size would show in that
+series regardless of the architecture it ran on.
