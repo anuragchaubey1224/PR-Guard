@@ -116,7 +116,15 @@ class TestLogFields:
         assert fields["consumes_attempt"] is False
         assert fields["job_id"] == "job-1"
         assert fields["delivery_id"] == "delivery-1"
+        assert fields["error_message"] == "diff touches a denylisted path"
         assert fields["context"] == {"path": ".github/workflows/deploy.yml"}
+
+    def test_fields_are_safe_as_logging_extra(self) -> None:
+        # `logging` raises if `extra` carries a reserved record key, so the obvious usage
+        # -- logger.error(msg, extra=error.log_fields()) -- must not crash.
+        reserved = {"message", "asctime", "name", "levelname", "args", "exc_info"}
+        fields = UnsafePatchError("x", job_id="j").log_fields()
+        assert reserved.isdisjoint(fields)
 
     def test_omits_absent_identity(self) -> None:
         fields = UnsafePatchError("no identity yet").log_fields()

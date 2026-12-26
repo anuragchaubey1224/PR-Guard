@@ -88,13 +88,17 @@ class PRGuardError(Exception):
         `context` is nested rather than flattened so a caller-supplied key cannot
         overwrite the taxonomy's own fields. It must never carry a credential: redaction
         is a safety net, not a licence.
+
+        The message is published as `error_message`, not `message`: these fields are meant
+        to be passed straight to `logging` as `extra=`, and the logging module refuses to
+        let `extra` overwrite a record's own `message`.
         """
         fields: dict[str, object] = {
             "error": type(self).__name__,
             "failure_class": self.failure_class.value,
             "retryable": self.retryable,
             "consumes_attempt": self.consumes_attempt,
-            "message": self.message,
+            "error_message": self.message,
         }
         if self.job_id is not None:
             fields["job_id"] = self.job_id
