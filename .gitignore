@@ -25,3 +25,7 @@ htmlcov/
 *.log
 .DS_Store
 .workspaces/
+
+# Frontend
+node_modules/
+frontend/dist/

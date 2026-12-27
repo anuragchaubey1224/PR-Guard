@@ -1,0 +1,145 @@
+.hero {
+  position: relative;
+  padding-block: var(--space-9) var(--space-8);
+  overflow: hidden;
+}
+
+@media (width >= 64rem) {
+  .hero {
+    padding-block: var(--space-10) var(--space-9);
+  }
+}
+
+/* A single, very quiet light source behind the headline. Not a gradient mesh --
+ * one radial wash, so the page has depth without the hero looking like a
+ * template. */
+.hero::before {
+  content: "";
+  position: absolute;
+  inset: -40% 0 auto;
+  height: 70%;
+  background: radial-gradient(
+    58% 100% at 46% 0%,
+    rgb(51 140 237 / 0.16) 0%,
+    rgb(51 140 237 / 0.05) 40%,
+    transparent 70%
+  );
+  pointer-events: none;
+}
+
+.hero__inner {
+  position: relative;
+}
+
+.hero__badge {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-1) var(--space-3) var(--space-1) var(--space-2);
+  margin-bottom: var(--space-5);
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  letter-spacing: 0.02em;
+  color: var(--ink-muted);
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+}
+
+.hero__badge-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--good);
+  flex: none;
+}
+
+.hero__title {
+  font-size: var(--text-hero);
+  /* Wide enough that the claim lands in three lines rather than five. A hero
+   * that fills the viewport reads as a slide, not as the top of a document. */
+  max-width: 19ch;
+  margin-bottom: var(--space-5);
+  font-weight: 600;
+  letter-spacing: -0.038em;
+}
+
+.hero__title em {
+  font-style: normal;
+  /* The one place a colour is used for emphasis in prose. It is the claim the
+   * whole design is arranged around, so it gets the accent and nothing else
+   * does. */
+  color: var(--accent-bright);
+}
+
+.hero__lede {
+  max-width: 56ch;
+  font-size: var(--text-lg);
+  color: var(--ink-muted);
+  margin-bottom: var(--space-6);
+}
+
+.hero__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-3);
+  margin-bottom: var(--space-8);
+}
+
+/* ---- Stat strip ---- */
+
+.stats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 1px;
+  background: var(--border-soft);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+@media (width >= 56rem) {
+  .stats {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+  }
+}
+
+.stat {
+  background: var(--surface);
+  padding: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-1);
+}
+
+.stat__value {
+  font-size: var(--text-xl);
+  font-weight: 580;
+  letter-spacing: -0.03em;
+  color: var(--ink);
+  line-height: 1.15;
+}
+
+.stat__unit {
+  font-size: 0.62em;
+  font-weight: 480;
+  color: var(--ink-faint);
+  margin-inline-start: 0.2em;
+  letter-spacing: 0;
+}
+
+.stat__label {
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+  line-height: 1.45;
+}
+
+.stat__note {
+  font-size: var(--text-xs);
+  color: var(--ink-faint);
+  font-family: var(--mono);
+  /* Pinned to the bottom of the tile rather than spaced below the label, so a
+   * two-line label does not knock its note out of line with the others. */
+  margin-top: auto;
+  padding-top: var(--space-2);
+}

@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="dark" />
+    <meta name="theme-color" content="#0b0d11" />
+
+    <title>PRGuard — an autonomous pull-request reviewer that never pushes</title>
+    <meta
+      name="description"
+      content="PRGuard reviews a pull request by running its tests in an isolated container, proposes a fix when they fail, verifies that fix against the suite, and posts one comment. It never commits, pushes, merges or approves."
+    />
+
+    <meta property="og:type" content="website" />
+    <meta property="og:title" content="PRGuard — an autonomous pull-request reviewer that never pushes" />
+    <meta
+      property="og:description"
+      content="Webhook to sandbox to one PR comment. A verified fix is reported as verified; an unverified one says so."
+    />
+    <meta name="twitter:card" content="summary_large_image" />
+
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='4' fill='%230b0d11'/><path d='M4.5 8.2l2.3 2.3 4.7-4.9' stroke='%230aac23' stroke-width='1.8' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>" />
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>

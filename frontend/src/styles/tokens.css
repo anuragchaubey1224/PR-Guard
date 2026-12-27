@@ -1,0 +1,97 @@
+/*
+ * Design tokens.
+ *
+ * The data colours are not chosen here -- they are the validated dark steps from
+ * the project's visualization palette, checked against this page's own surface
+ * (#14181F) rather than against a generic one. Slots 1-3 clear every gate on the
+ * all-pairs list: worst CVD separation 12.8, worst normal-vision 19.4, all above
+ * 3:1 against the surface.
+ *
+ * Status colours are a separate set and are NOT distinguishable by hue alone:
+ * `--good` against `--critical` measures a CVD deutan separation of 4.0, which is
+ * to say a red-green colourblind reader cannot tell them apart. That is expected
+ * of a status palette and the mitigation is structural -- every state in this
+ * interface carries a glyph and a word next to its colour, never the colour on
+ * its own. If you add a state, give it both.
+ */
+
+:root {
+  color-scheme: dark;
+
+  /* Surfaces, darkest first. */
+  --page: #0b0d11;
+  --surface: #14181f;
+  --surface-raised: #1a1f28;
+  --surface-sunken: #0e1116;
+
+  /* Hairlines. Sub-3:1 by design: a border is not text. */
+  --border: #2a313d;
+  --border-soft: #1e242e;
+
+  /* Ink. 16.3:1, 7.6:1 and 4.5:1 against the page. */
+  --ink: #e8ebf0;
+  --ink-muted: #9aa3b2;
+  --ink-faint: #7c8695;
+
+  /* Data series. Assigned in fixed order, never cycled. */
+  --series-1: #338ced;
+  --series-2: #e76624;
+  --series-3: #00a888;
+
+  /* Status. Always shipped with a glyph and a label -- see the note above. */
+  --good: #0aac23;
+  --warning: #fbb315;
+  --critical: #dc3c3d;
+  --neutral: #7c8695;
+
+  /* Chart chrome, recessive by construction. */
+  --grid: #222835;
+  --axis: #39414f;
+
+  /* The brand accent is the series blue, brightened for interactive states, so
+   * that the page and its charts speak with one colour system rather than two. */
+  --accent: #338ced;
+  --accent-bright: #5aa4f5;
+  --accent-wash: rgb(51 140 237 / 0.1);
+
+  /* Type. One sans, one mono: anything a machine produced is set in the mono so
+   * that a SHA, a state name and a diff are visually distinct from prose. */
+  --sans: "Inter Variable", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --mono: "JetBrains Mono Variable", ui-monospace, "SF Mono", Menlo, monospace;
+
+  /* A fluid scale. `clamp` rather than breakpoints so the rhythm holds at every
+   * width instead of stepping at three of them. */
+  --text-xs: 0.75rem;
+  --text-sm: 0.8125rem;
+  --text-base: 0.9375rem;
+  --text-lg: clamp(1.0625rem, 0.4vw + 0.95rem, 1.1875rem);
+  --text-xl: clamp(1.25rem, 0.8vw + 1.05rem, 1.5rem);
+  --text-2xl: clamp(1.625rem, 1.6vw + 1.25rem, 2.125rem);
+  --text-3xl: clamp(2rem, 3.2vw + 1.25rem, 3.25rem);
+  --text-hero: clamp(2.375rem, 3.4vw + 1.3rem, 3.875rem);
+
+  /* Spacing, on a 4px base. */
+  --space-1: 0.25rem;
+  --space-2: 0.5rem;
+  --space-3: 0.75rem;
+  --space-4: 1rem;
+  --space-5: 1.5rem;
+  --space-6: 2rem;
+  --space-7: 3rem;
+  --space-8: 4rem;
+  --space-9: 6rem;
+  --space-10: 8rem;
+
+  --radius-sm: 4px;
+  --radius: 8px;
+  --radius-lg: 14px;
+
+  --measure: 68ch;
+  --page-max: 1140px;
+
+  /* Shadows are nearly absent on a dark surface -- elevation is carried by the
+   * surface step and the hairline, not by a glow. */
+  --shadow: 0 1px 2px rgb(0 0 0 / 0.4), 0 8px 24px -12px rgb(0 0 0 / 0.5);
+
+  --ease: cubic-bezier(0.32, 0.72, 0, 1);
+}

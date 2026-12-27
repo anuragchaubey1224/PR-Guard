@@ -1,0 +1,220 @@
+/* ---- Header ---- */
+
+.masthead {
+  position: sticky;
+  top: 0;
+  z-index: 50;
+  background: color-mix(in oklab, var(--page) 82%, transparent);
+  backdrop-filter: blur(14px) saturate(140%);
+  border-bottom: 1px solid transparent;
+  transition: border-color 0.25s var(--ease);
+}
+
+.masthead[data-scrolled="true"] {
+  border-bottom-color: var(--border-soft);
+}
+
+.masthead__inner {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  height: var(--space-9);
+}
+
+.wordmark {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  font-weight: 620;
+  letter-spacing: -0.03em;
+  color: var(--ink);
+  text-decoration: none;
+  flex: none;
+}
+
+.wordmark:hover {
+  color: var(--ink);
+}
+
+.wordmark__glyph {
+  width: 22px;
+  height: 22px;
+  flex: none;
+}
+
+/* ---- Nav ---- */
+
+.nav {
+  display: none;
+  align-items: center;
+  gap: var(--space-1);
+  margin-inline-start: auto;
+}
+
+@media (width >= 64rem) {
+  .nav {
+    display: flex;
+  }
+}
+
+.nav__link {
+  position: relative;
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
+  color: var(--ink-faint);
+  text-decoration: none;
+  border-radius: var(--radius-sm);
+  transition:
+    color 0.15s var(--ease),
+    background-color 0.15s var(--ease);
+  white-space: nowrap;
+}
+
+.nav__link:hover {
+  color: var(--ink);
+  background: var(--surface);
+}
+
+.nav__link[aria-current="true"] {
+  color: var(--ink);
+}
+
+.nav__link[aria-current="true"]::after {
+  content: "";
+  position: absolute;
+  inset-inline: var(--space-3);
+  bottom: 2px;
+  height: 1.5px;
+  background: var(--accent);
+  border-radius: 1px;
+}
+
+.masthead__cta {
+  margin-inline-start: auto;
+  flex: none;
+}
+
+@media (width >= 64rem) {
+  .masthead__cta {
+    margin-inline-start: var(--space-4);
+  }
+}
+
+/* ---- Buttons ---- */
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-4);
+  font-size: var(--text-sm);
+  font-weight: 520;
+  line-height: 1.4;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--surface);
+  color: var(--ink);
+  text-decoration: none;
+  white-space: nowrap;
+  transition:
+    background-color 0.15s var(--ease),
+    border-color 0.15s var(--ease),
+    transform 0.15s var(--ease);
+}
+
+.button:hover {
+  background: var(--surface-raised);
+  border-color: var(--axis);
+  color: var(--ink);
+}
+
+.button:active {
+  transform: translateY(0.5px);
+}
+
+.button--primary {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+  font-weight: 560;
+}
+
+.button--primary:hover {
+  background: var(--accent-bright);
+  border-color: var(--accent-bright);
+  color: #fff;
+}
+
+/* ---- Section scaffolding ---- */
+
+.section {
+  padding-block: var(--space-9);
+  border-top: 1px solid var(--border-soft);
+}
+
+.section:first-of-type {
+  border-top: none;
+}
+
+.section__eyebrow {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  margin-bottom: var(--space-4);
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+}
+
+.section__eyebrow::after {
+  content: "";
+  flex: 1;
+  height: 1px;
+  background: var(--border-soft);
+}
+
+.section__title {
+  font-size: var(--text-2xl);
+  margin-bottom: var(--space-4);
+  max-width: 24ch;
+}
+
+.section__lede {
+  max-width: var(--measure);
+  color: var(--ink-muted);
+  font-size: var(--text-lg);
+  margin-bottom: var(--space-7);
+}
+
+/* ---- Footer ---- */
+
+.colophon {
+  padding-block: var(--space-7) var(--space-8);
+  border-top: 1px solid var(--border-soft);
+  color: var(--ink-faint);
+  font-size: var(--text-sm);
+}
+
+.colophon__row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-5);
+  align-items: baseline;
+  justify-content: space-between;
+}
+
+.colophon__links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-5);
+}
+
+.colophon a {
+  color: var(--ink-muted);
+}
+
+.colophon a:hover {
+  color: var(--ink);
+}
