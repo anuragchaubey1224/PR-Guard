@@ -2,6 +2,7 @@ import { Architecture } from "./components/Architecture.tsx";
 import { Colophon, Masthead, Section } from "./components/Chrome.tsx";
 import { Hero } from "./components/Hero.tsx";
 import { Comment } from "./components/Comment.tsx";
+import { Cost } from "./components/Cost.tsx";
 import { RepairLoop } from "./components/RepairLoop.tsx";
 import { Safety } from "./components/Safety.tsx";
 import { States } from "./components/States.tsx";
@@ -109,9 +110,24 @@ export function App() {
           <Safety />
         </Section>
 
+        <Section
+          id="cost"
+          eyebrow="06 — What it costs"
+          title="Measured, with the caveats"
+          lede={
+            <p>
+              The design budgeted this host from estimates made before any of it existed. These are
+              measurements that replaced them — and the two things they do not establish are on the
+              page rather than in a footnote.
+            </p>
+          }
+        >
+          <Cost />
+        </Section>
+
         {SECTIONS.filter(
           (section) =>
-            !["review", "repair", "architecture", "states", "safety"].includes(section.id),
+            !["review", "repair", "architecture", "states", "safety", "cost"].includes(section.id),
         ).map((section) => {
           const copy = PLACEHOLDER[section.id];
           if (!copy) return null;
