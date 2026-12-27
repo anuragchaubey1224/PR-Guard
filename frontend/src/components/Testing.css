@@ -1,0 +1,132 @@
+.tiers {
+  width: 100%;
+  border-collapse: collapse;
+  margin-bottom: var(--space-7);
+}
+
+.tiers th {
+  text-align: start;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+  padding: 0 var(--space-4) var(--space-3) 0;
+  border-bottom: 1px solid var(--border-soft);
+}
+
+.tiers td {
+  padding: var(--space-4) var(--space-4) var(--space-4) 0;
+  border-bottom: 1px solid var(--border-soft);
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+  vertical-align: middle;
+}
+
+.tiers td:first-child {
+  font-family: var(--mono);
+  color: var(--ink);
+}
+
+.tiers th:nth-child(3),
+.tiers th:nth-child(4),
+.tiers td:nth-child(3),
+.tiers td:nth-child(4) {
+  text-align: end;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+}
+
+.tiers tfoot td {
+  border-bottom: none;
+  color: var(--ink);
+  font-weight: 540;
+}
+
+/* A bar in the count cell, so the 50× difference between the tiers is visible
+   rather than something the reader has to work out from four digits. */
+.tier-bar {
+  display: block;
+  height: 3px;
+  margin-top: var(--space-2);
+  background: var(--series-1);
+  border-radius: 2px;
+  margin-inline-start: auto;
+}
+
+/* ---- Conventions ---- */
+
+.conventions {
+  display: grid;
+  gap: var(--space-5);
+}
+
+@media (width >= 52rem) {
+  .conventions {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.convention {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border-soft);
+}
+
+.convention h4 {
+  font-size: var(--text-sm);
+  font-weight: 560;
+  margin-bottom: var(--space-2);
+}
+
+.convention p {
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+  line-height: 1.65;
+}
+
+/* ---- The run-it block ---- */
+
+.runit {
+  margin-top: var(--space-7);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+.runit__head {
+  padding: var(--space-3) var(--space-5);
+  background: var(--surface);
+  border-bottom: 1px solid var(--border-soft);
+  font-size: var(--text-xs);
+  color: var(--ink-faint);
+  font-family: var(--mono);
+}
+
+.runit__body {
+  padding: var(--space-5);
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  line-height: 2;
+  overflow-x: auto;
+}
+
+.runit__cmd {
+  color: var(--ink);
+  white-space: pre;
+}
+
+.runit__cmd::before {
+  content: "$ ";
+  color: var(--accent);
+}
+
+.runit__out {
+  color: var(--ink-faint);
+  white-space: pre;
+}
+
+.runit__note {
+  color: var(--ink-faint);
+  white-space: pre;
+}

@@ -5,6 +5,9 @@ opens, PRGuard runs the repository's test suite in an isolated container, and if
 fails it asks a model for a patch, applies that patch to a copy, and runs the suite again. It
 posts one comment saying what happened.
 
+**[See how it works →](https://anuragchaubey1224.github.io/PR-Guard/)** — one review walked
+through stage by stage, with the architecture and the measured numbers.
+
 **It never commits, pushes, merges, approves, or changes a branch.** There is no code path in
 this repository that can. A proposed fix reaches a human as a diff in a comment, verified or
 not, and the comment says which.
@@ -139,6 +142,20 @@ method and the caveats:
 It is designed for a 1 GB host, which is the constraint most of its decisions come from: one
 sandbox container at a time, a queue in Redis rather than a broker, metrics as structured log
 records rather than a Prometheus process.
+
+## The project page
+
+[anuragchaubey1224.github.io/PR-Guard](https://anuragchaubey1224.github.io/PR-Guard/) is a static
+page built from `frontend/` and deployed by GitHub Actions. It holds no credentials, calls no API
+and reads no database — it is a walkthrough, not a dashboard, so it keeps working whether or not
+anything is deployed.
+
+Its claims are checked against this repository by `tests/unit/test_site_claims.py`: every test
+file it names, every state it draws, every `mem_limit` it quotes and every test count it gives.
+
+```sh
+cd frontend && npm install && npm run dev
+```
 
 ## Status
 

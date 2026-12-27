@@ -53,9 +53,14 @@ export const MEMORY = {
 } as const;
 
 export const TESTS = [
-  { tier: "unit", needs: "nothing", count: 1469, seconds: 13 },
+  { tier: "unit", needs: "nothing", count: 1485, seconds: 13 },
   { tier: "integration", needs: "PostgreSQL", count: 117, seconds: 13 },
   { tier: "docker", needs: "PostgreSQL + Docker", count: 28, seconds: 57 },
 ] as const;
 
 export const TOTAL_TESTS = TESTS.reduce((sum, tier) => sum + tier.count, 0);
+
+/** How long `make install && make test` takes from a fresh clone with nothing
+ *  configured. Measured, including the skip for the frontend type-check that
+ *  cannot run before `npm install`. */
+export const FRESH_CLONE = { seconds: 18.1, passed: 1483, skipped: 1 } as const;

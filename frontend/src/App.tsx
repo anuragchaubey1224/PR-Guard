@@ -6,20 +6,8 @@ import { Cost } from "./components/Cost.tsx";
 import { RepairLoop } from "./components/RepairLoop.tsx";
 import { Safety } from "./components/Safety.tsx";
 import { States } from "./components/States.tsx";
+import { Testing } from "./components/Testing.tsx";
 import { Walkthrough } from "./components/Walkthrough.tsx";
-import { SECTIONS } from "./lib/sections.ts";
-
-/** Sections that are not built yet still appear, so the nav and the scroll spy
- *  are exercised from the first commit rather than from the last. */
-const PLACEHOLDER: Record<string, { eyebrow: string; title: string }> = {
-  review: { eyebrow: "01 — The review", title: "What happens when a pull request opens" },
-  repair: { eyebrow: "02 — The repair loop", title: "When the suite fails" },
-  architecture: { eyebrow: "03 — Architecture", title: "Six processes on one small host" },
-  states: { eyebrow: "04 — States", title: "Fifteen states, and why that many" },
-  safety: { eyebrow: "05 — Safety", title: "What it is not allowed to do" },
-  cost: { eyebrow: "06 — What it costs", title: "Measured, with the caveats" },
-  testing: { eyebrow: "07 — Testing", title: "How this repository is tested" },
-};
 
 export function App() {
   return (
@@ -125,14 +113,20 @@ export function App() {
           <Cost />
         </Section>
 
-        {SECTIONS.filter(
-          (section) =>
-            !["review", "repair", "architecture", "states", "safety", "cost"].includes(section.id),
-        ).map((section) => {
-          const copy = PLACEHOLDER[section.id];
-          if (!copy) return null;
-          return <Section key={section.id} id={section.id} eyebrow={copy.eyebrow} title={copy.title} />;
-        })}
+        <Section
+          id="testing"
+          eyebrow="07 — Testing"
+          title="How this repository is tested"
+          lede={
+            <p>
+              Three tiers, named for what they need rather than for what they are. The first needs
+              nothing at all, which is the one that matters: a new contributor reaches a passing
+              suite before they have configured anything.
+            </p>
+          }
+        >
+          <Testing />
+        </Section>
       </main>
       <Colophon />
     </>

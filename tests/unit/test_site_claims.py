@@ -137,6 +137,48 @@ class TestEveryValueItQuotesIsTheRealOne:
                 f"the site says {name} is {mb}m; compose says {real.get(name)}m"
             )
 
+    def test_the_test_counts_are_not_overstated(self) -> None:
+        """The site quotes how many tests each tier holds.
+
+        Asserted as a bound rather than as equality, for two reasons. The first
+        is that an exact match is self-referential: this test lives in the unit
+        tier, so adding it changed the number it checks, and so would every test
+        added afterwards. A guard that breaks on every unrelated commit is a
+        guard somebody deletes.
+
+        The second is that the two directions are not equally bad. Claiming more
+        tests than exist is a false claim; running a few more than the page says
+        is a page that is slightly behind. So the page may never overstate, and
+        may fall no more than two per cent short.
+        """
+        text = (DATA / "measurements.ts").read_text()
+        quoted = {
+            tier: int(count)
+            for tier, count in re.findall(r'tier: "([a-z]+)", needs: "[^"]*", count: (\d+)', text)
+        }
+
+        assert quoted, "the site quotes no test counts"
+        for tier, count in quoted.items():
+            collected = subprocess.run(  # noqa: S603
+                ["uv", "run", "pytest", "-o", "addopts=", "-m", tier, "--collect-only", "-q"],  # noqa: S607
+                cwd=PROJECT_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            match = re.search(r"^(\d+)/", collected.stdout.strip().splitlines()[-1])
+            if match is None:
+                match = re.search(r"^(\d+)\b", collected.stdout.strip().splitlines()[-1])
+            assert match, f"could not read the collected count for {tier}"
+
+            actual = int(match.group(1))
+            assert count <= actual, f"the site claims {tier} has {count} tests; only {actual} exist"
+            drift = (actual - count) / actual
+            assert drift <= 0.02, (
+                f"the site says {tier} has {count} tests and {actual} exist "
+                f"({drift:.1%} behind) -- update frontend/src/data/measurements.ts"
+            )
+
     def test_the_sandbox_flags_are_the_real_ones(self) -> None:
         """Each flag the safety section names must appear in the runner."""
         runner = (PROJECT_ROOT / "app" / "sandbox" / "docker_runner.py").read_text()
