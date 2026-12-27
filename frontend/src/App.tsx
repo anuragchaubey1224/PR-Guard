@@ -1,5 +1,7 @@
 import { Colophon, Masthead, Section } from "./components/Chrome.tsx";
 import { Hero } from "./components/Hero.tsx";
+import { Comment } from "./components/Comment.tsx";
+import { RepairLoop } from "./components/RepairLoop.tsx";
 import { Walkthrough } from "./components/Walkthrough.tsx";
 import { SECTIONS } from "./lib/sections.ts";
 
@@ -39,7 +41,27 @@ export function App() {
           <Walkthrough />
         </Section>
 
-        {SECTIONS.filter((section) => section.id !== "review").map((section) => {
+        <Section
+          id="repair"
+          eyebrow="02 — The repair loop"
+          title="When the suite fails"
+          lede={
+            <p>
+              A fix only counts if the suite says so. Everything below exists to keep the word
+              “verified” honest — and to make the comment say so plainly when it is not.
+            </p>
+          }
+        >
+          <RepairLoop />
+          <h3 className="subhead">What lands on the pull request</h3>
+          <p className="subhead__note">
+            One comment, whatever happened. These are the three it can post, in the words the
+            formatter actually uses.
+          </p>
+          <Comment />
+        </Section>
+
+        {SECTIONS.filter((section) => !["review", "repair"].includes(section.id)).map((section) => {
           const copy = PLACEHOLDER[section.id];
           if (!copy) return null;
           return <Section key={section.id} id={section.id} eyebrow={copy.eyebrow} title={copy.title} />;

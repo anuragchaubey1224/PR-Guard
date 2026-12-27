@@ -1,0 +1,133 @@
+/* Stacked rather than side by side. Two columns of very different heights left
+ * a void beside the shorter one, and the two halves are sequential anyway: the
+ * loop, then what each kind of failure costs inside it. */
+.loop {
+  display: grid;
+  gap: var(--space-4);
+  margin-bottom: var(--space-7);
+}
+
+.loop__steps {
+  display: grid;
+  gap: var(--space-2);
+  padding: var(--space-5);
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+}
+
+@media (width >= 40rem) {
+  .loop__steps {
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: var(--space-3);
+  }
+}
+
+.loop__step {
+  position: relative;
+  padding: var(--space-4) var(--space-3);
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+}
+
+/* The arrow between steps. Drawn with a pseudo-element rather than an inline
+ * SVG per gap, so the row reflows at any column count without stray arrows. */
+@media (width >= 40rem) {
+  .loop__step:not(:last-child)::after {
+    content: "";
+    position: absolute;
+    top: 50%;
+    right: calc(var(--space-3) * -1 - 1px);
+    width: var(--space-3);
+    height: 1px;
+    background: var(--axis);
+  }
+}
+
+.loop__n {
+  font-family: var(--mono);
+  font-size: 0.625rem;
+  letter-spacing: 0.1em;
+  color: var(--ink-faint);
+  display: block;
+  margin-bottom: var(--space-2);
+}
+
+.loop__what {
+  font-size: var(--text-sm);
+  font-weight: 520;
+  color: var(--ink);
+  line-height: 1.4;
+  margin-bottom: var(--space-1);
+}
+
+.loop__detail {
+  font-size: var(--text-xs);
+  color: var(--ink-faint);
+  line-height: 1.55;
+}
+
+/* ---- The budget panel ---- */
+
+.budget {
+  padding: var(--space-5);
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+}
+
+.budget h3 {
+  font-size: var(--text-sm);
+  font-weight: 560;
+  margin-bottom: var(--space-4);
+}
+
+.budget__rows {
+  display: grid;
+  gap: var(--space-4);
+}
+
+@media (width >= 52rem) {
+  .budget__rows {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-5);
+  }
+}
+
+.budget__row {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--space-2);
+  padding-top: var(--space-4);
+  /* A rule above each column rather than between stacked rows: at three across,
+   * a top border reads as a column head and a left border would read as a
+   * quote. */
+  border-top: 1px solid var(--border-soft);
+  font-size: var(--text-sm);
+}
+
+.budget__tag {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 0.625rem;
+  letter-spacing: 0.04em;
+  padding: 0.15em 0.5em;
+  border-radius: var(--radius-sm);
+  border: 1px solid;
+  background: color-mix(in oklab, var(--tone) 12%, transparent);
+  border-color: color-mix(in oklab, var(--tone) 32%, transparent);
+  color: color-mix(in oklab, var(--tone) 68%, var(--ink));
+}
+
+.budget__text {
+  color: var(--ink-muted);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+}
+
+.budget__text strong {
+  color: var(--ink);
+  font-weight: 540;
+}

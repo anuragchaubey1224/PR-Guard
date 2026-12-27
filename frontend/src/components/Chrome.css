@@ -218,3 +218,17 @@
 .colophon a:hover {
   color: var(--ink);
 }
+
+.subhead {
+  font-size: var(--text-lg);
+  font-weight: 560;
+  letter-spacing: -0.02em;
+  margin-bottom: var(--space-2);
+}
+
+.subhead__note {
+  color: var(--ink-muted);
+  font-size: var(--text-sm);
+  max-width: var(--measure);
+  margin-bottom: var(--space-5);
+}
