@@ -166,5 +166,8 @@ reading the smoke script — not by running it against a live GitHub App.
 
 ## Licence
 
-No licence has been chosen yet, which means default copyright applies and nobody else may use
-this. If you want to, open an issue and ask.
+[MIT](LICENSE). Use it, fork it, build on it — keep the copyright notice.
+
+One thing the licence does not cover: this repository has never run against a production
+repository or a real deployment host, so treat it as a reference implementation rather than
+something to point at your main branch unreviewed.

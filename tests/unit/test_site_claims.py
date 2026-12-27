@@ -179,6 +179,47 @@ class TestEveryValueItQuotesIsTheRealOne:
                 f"({drift:.1%} behind) -- update frontend/src/data/measurements.ts"
             )
 
+    def test_the_social_card_agrees_with_the_page(self) -> None:
+        """The card is a PNG, so nothing about it fails loudly.
+
+        Nobody looks at an og:image again after writing it, and it is the one
+        artefact that travels on its own -- into a chat window, a timeline, a
+        preview card -- with none of the page's caveats beside it. So the figures
+        on it are read out of the generator it is rendered from and checked
+        against the same data the page uses.
+        """
+        card = (FRONTEND / "og" / "card.html").read_text()
+        measurements = (DATA / "measurements.ts").read_text()
+
+        total = sum(
+            int(count)
+            for count in re.findall(r'tier: "[a-z]+", needs: "[^"]*", count: (\d+)', measurements)
+        )
+        assert f"<b>{total:,}</b>" in card, (
+            f"the card does not show the real total of {total:,} tests -- "
+            "re-render it with frontend/og/render.sh"
+        )
+
+        host_mb = int(re.search(r"hostMb: (\d+)", measurements).group(1))  # type: ignore[union-attr]
+        assert f"<b>{host_mb // 1024} GB</b>" in card, "the card quotes the wrong host size"
+
+        # The claim the whole project rests on has to be the one on the card.
+        assert "never pushes" in card
+
+        rendered = FRONTEND / "public" / "og.png"
+        assert rendered.exists(), "frontend/public/og.png is missing"
+        assert rendered.stat().st_size > 10_000, "og.png looks empty"
+
+    def test_the_card_is_declared_at_an_absolute_url(self) -> None:
+        """A scraper fetches the URL in the tag; it does not resolve it."""
+        html = (FRONTEND / "index.html").read_text()
+        image = re.search(r'property="og:image" content="([^"]+)"', html)
+        assert image, "no og:image is declared"
+        assert image.group(1).startswith("https://"), (
+            f"og:image must be absolute, got {image.group(1)}"
+        )
+        assert image.group(1).endswith("/og.png")
+
     def test_the_sandbox_flags_are_the_real_ones(self) -> None:
         """Each flag the safety section names must appear in the runner."""
         runner = (PROJECT_ROOT / "app" / "sandbox" / "docker_runner.py").read_text()

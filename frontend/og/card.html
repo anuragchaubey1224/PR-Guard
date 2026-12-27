@@ -1,0 +1,79 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<!-- The source of frontend/public/og.png. Regenerate with frontend/og/render.sh
+     after changing any figure below; the PNG is committed because social
+     scrapers fetch a URL, they do not run a build. -->
+<style>
+@font-face { font-family: "Inter"; src: url("../node_modules/@fontsource-variable/inter/files/inter-latin-wght-normal.woff2") format("woff2-variations"); font-weight: 100 900; font-display: block; }
+@font-face { font-family: "JB"; src: url("../node_modules/@fontsource-variable/jetbrains-mono/files/jetbrains-mono-latin-wght-normal.woff2") format("woff2-variations"); font-weight: 100 800; font-display: block; }
+:root {
+  --page:#0b0d11; --surface:#14181f; --border:#2a313d; --border-soft:#1e242e;
+  --ink:#e8ebf0; --ink-muted:#9aa3b2; --ink-faint:#7c8695;
+  --accent:#338ced; --accent-bright:#5aa4f5; --good:#0aac23;
+}
+* { margin:0; padding:0; box-sizing:border-box; }
+body {
+  width:1200px; height:630px; background:var(--page); color:var(--ink);
+  font-family:"Inter",sans-serif; display:flex; flex-direction:column;
+  justify-content:space-between; padding:72px 76px; overflow:hidden; position:relative;
+  -webkit-font-smoothing:antialiased;
+}
+/* A single soft wash from the accent, same hue the page uses for emphasis. */
+body::before {
+  content:""; position:absolute; inset:0;
+  background:radial-gradient(1100px 500px at 88% -12%, rgba(51,140,237,0.17), transparent 62%);
+  pointer-events:none;
+}
+.top { display:flex; align-items:center; gap:13px; position:relative; }
+.mark {
+  width:30px; height:30px; border-radius:8px; background:var(--surface);
+  border:1px solid var(--border); display:grid; place-items:center;
+  color:var(--good); font-size:17px; font-weight:700;
+}
+.name { font-size:21px; font-weight:580; letter-spacing:-0.012em; }
+.badge {
+  margin-left:auto; font-family:"JB",monospace; font-size:13px; color:var(--ink-faint);
+  border:1px solid var(--border-soft); border-radius:999px; padding:7px 15px;
+  background:var(--surface);
+}
+h1 {
+  position:relative; font-size:78px; line-height:1.035; letter-spacing:-0.035em;
+  font-weight:600; max-width:19ch;
+}
+h1 em { font-style:normal; color:var(--accent-bright); }
+.lede {
+  position:relative; margin-top:26px; font-size:24px; line-height:1.45;
+  color:var(--ink-muted); max-width:44ch; font-weight:400;
+}
+.stats {
+  position:relative; display:flex; gap:0; border-top:1px solid var(--border-soft);
+  padding-top:24px;
+}
+.stat { padding-right:52px; }
+.stat b { display:block; font-size:31px; font-weight:580; letter-spacing:-0.025em; }
+.stat span {
+  display:block; margin-top:5px; font-family:"JB",monospace; font-size:12.5px;
+  color:var(--ink-faint); letter-spacing:0.02em;
+}
+.stat.last { margin-left:auto; padding-right:0; text-align:right; }
+.stat.last b { color:var(--ink-muted); font-size:19px; font-weight:500; font-family:"JB",monospace; letter-spacing:0; }
+</style></head>
+<body>
+  <div class="top">
+    <div class="mark">&#10003;</div>
+    <div class="name">PRGuard</div>
+    <div class="badge">autonomous PR review &middot; self-healing CI</div>
+  </div>
+
+  <div>
+    <h1>It reviews the pull request, fixes what it can, and <em>never pushes</em>.</h1>
+    <p class="lede">Runs the suite in a sandbox with no network. If it fails, it asks for a patch, verifies it, and posts one comment.</p>
+  </div>
+
+  <div class="stats">
+    <div class="stat"><b>1,630</b><span>TESTS, THREE TIERS</span></div>
+    <div class="stat"><b>0</b><span>CONTAINERS LEAKED</span></div>
+    <div class="stat"><b>1 GB</b><span>WHOLE HOST</span></div>
+    <div class="stat last"><b>github.com/anuragchaubey1224</b><span>PYTHON &middot; FASTAPI &middot; LANGGRAPH &middot; DOCKER</span></div>
+  </div>
+</body></html>
