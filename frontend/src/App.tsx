@@ -1,3 +1,4 @@
+import { Architecture } from "./components/Architecture.tsx";
 import { Colophon, Masthead, Section } from "./components/Chrome.tsx";
 import { Hero } from "./components/Hero.tsx";
 import { Comment } from "./components/Comment.tsx";
@@ -61,7 +62,24 @@ export function App() {
           <Comment />
         </Section>
 
-        {SECTIONS.filter((section) => !["review", "repair"].includes(section.id)).map((section) => {
+        <Section
+          id="architecture"
+          eyebrow="03 — Architecture"
+          title="Six processes on one small host"
+          lede={
+            <p>
+              The shape comes from the budget. A 1 GB machine cannot run a broker, a metrics
+              process and two sandboxes, so it runs none of those — and the design is what is left
+              once that is true.
+            </p>
+          }
+        >
+          <Architecture />
+        </Section>
+
+        {SECTIONS.filter(
+          (section) => !["review", "repair", "architecture"].includes(section.id),
+        ).map((section) => {
           const copy = PLACEHOLDER[section.id];
           if (!copy) return null;
           return <Section key={section.id} id={section.id} eyebrow={copy.eyebrow} title={copy.title} />;

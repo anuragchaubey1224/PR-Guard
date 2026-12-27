@@ -1,0 +1,122 @@
+.arch {
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  padding: var(--space-5);
+  overflow-x: auto;
+}
+
+@media (width >= 56rem) {
+  .arch {
+    padding: var(--space-6);
+  }
+}
+
+.arch__svg {
+  width: 100%;
+  min-width: 46rem;
+  height: auto;
+}
+
+/* The boundary rings. Drawn behind everything, so the boxes sit on them. */
+.arch-zone {
+  fill: var(--surface-sunken);
+  stroke: var(--border-soft);
+  stroke-width: 1;
+}
+
+.arch-zone--sandbox {
+  stroke: color-mix(in oklab, var(--critical) 32%, transparent);
+  stroke-dasharray: 3 3;
+  fill: color-mix(in oklab, var(--critical) 4%, var(--surface-sunken));
+}
+
+.arch-zone__label {
+  fill: var(--ink-faint);
+  font-family: var(--mono);
+  font-size: 9px;
+  letter-spacing: 0.1em;
+}
+
+.arch-node {
+  fill: var(--surface-raised);
+  stroke: var(--border);
+  stroke-width: 1;
+}
+
+.arch-node--edge {
+  stroke: color-mix(in oklab, var(--series-1) 45%, transparent);
+}
+
+.arch-node__title {
+  fill: var(--ink);
+  font-family: var(--sans);
+  font-size: 12px;
+  font-weight: 540;
+}
+
+.arch-node__sub {
+  fill: var(--ink-faint);
+  font-family: var(--mono);
+  font-size: 9.5px;
+}
+
+.arch-flow {
+  stroke: var(--axis);
+  stroke-width: 1.4;
+  fill: none;
+  marker-end: url(#arrow);
+}
+
+.arch-flow--data {
+  stroke: color-mix(in oklab, var(--series-1) 60%, transparent);
+}
+
+.arch-flow__label {
+  fill: var(--ink-faint);
+  font-family: var(--mono);
+  font-size: 9px;
+}
+
+.arch-cross {
+  stroke: var(--critical);
+  stroke-width: 1.6;
+}
+
+/* ---- The notes beside the diagram ---- */
+
+.arch-notes {
+  display: grid;
+  gap: var(--space-4);
+  margin-top: var(--space-5);
+}
+
+@media (width >= 52rem) {
+  .arch-notes {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: var(--space-5);
+  }
+}
+
+.arch-note {
+  padding-top: var(--space-4);
+  border-top: 1px solid var(--border-soft);
+}
+
+.arch-note h4 {
+  font-size: var(--text-sm);
+  font-weight: 560;
+  margin-bottom: var(--space-2);
+  color: var(--ink);
+}
+
+.arch-note p {
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+  line-height: 1.6;
+}
+
+.arch-note code {
+  color: var(--ink);
+  font-size: 0.86em;
+}
