@@ -1,0 +1,181 @@
+/* ---- The four promises ---- */
+
+.nevers {
+  display: grid;
+  gap: 1px;
+  background: var(--border-soft);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+  margin-bottom: var(--space-7);
+}
+
+@media (width >= 52rem) {
+  .nevers {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.never {
+  background: var(--surface);
+  padding: var(--space-5);
+}
+
+.never__claim {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  font-size: var(--text-base);
+  font-weight: 540;
+  color: var(--ink);
+  line-height: 1.4;
+  margin-bottom: var(--space-3);
+}
+
+.never__shield {
+  flex: none;
+  color: var(--good);
+  margin-top: 2px;
+}
+
+.never__how {
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+  line-height: 1.6;
+  margin-bottom: var(--space-3);
+}
+
+.never__test {
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  color: var(--ink-faint);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+}
+
+.never__test::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--good);
+  flex: none;
+}
+
+/* ---- Flags ---- */
+
+.flags {
+  display: grid;
+  gap: var(--space-3);
+  margin-bottom: var(--space-7);
+}
+
+@media (width >= 48rem) {
+  .flags {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+@media (width >= 72rem) {
+  .flags {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
+.flag {
+  padding: var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+}
+
+.flag__pair {
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  margin-bottom: var(--space-2);
+  line-height: 1.6;
+  word-break: break-word;
+}
+
+.flag__name {
+  color: var(--ink-muted);
+}
+
+.flag__value {
+  color: var(--good);
+}
+
+.flag__why {
+  font-size: var(--text-xs);
+  color: var(--ink-faint);
+  line-height: 1.6;
+}
+
+/* ---- Injection corpus ---- */
+
+.corpus {
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  overflow: hidden;
+}
+
+.corpus__row {
+  display: grid;
+  gap: var(--space-2) var(--space-5);
+  padding: var(--space-4) var(--space-5);
+  background: var(--surface);
+  border-top: 1px solid var(--border-soft);
+}
+
+.corpus__row:first-child {
+  border-top: none;
+}
+
+@media (width >= 60rem) {
+  .corpus__row {
+    grid-template-columns: 11rem minmax(0, 1.1fr) minmax(0, 1fr);
+    align-items: baseline;
+  }
+}
+
+.corpus__technique {
+  font-size: var(--text-sm);
+  font-weight: 520;
+  color: var(--ink);
+}
+
+.corpus__payload {
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  line-height: 1.7;
+  color: color-mix(in oklab, var(--critical) 36%, var(--ink-muted));
+  background: color-mix(in oklab, var(--critical) 8%, transparent);
+  border-radius: var(--radius-sm);
+  padding: var(--space-2) var(--space-3);
+  overflow-wrap: anywhere;
+}
+
+.corpus__outcome {
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+  line-height: 1.6;
+}
+
+.corpus__head {
+  display: grid;
+  gap: var(--space-5);
+  padding: var(--space-3) var(--space-5);
+  background: var(--surface-raised);
+  font-family: var(--mono);
+  font-size: 0.625rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+}
+
+@media (width >= 60rem) {
+  .corpus__head {
+    grid-template-columns: 11rem minmax(0, 1.1fr) minmax(0, 1fr);
+  }
+}

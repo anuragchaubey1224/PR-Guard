@@ -3,6 +3,7 @@ import { Colophon, Masthead, Section } from "./components/Chrome.tsx";
 import { Hero } from "./components/Hero.tsx";
 import { Comment } from "./components/Comment.tsx";
 import { RepairLoop } from "./components/RepairLoop.tsx";
+import { Safety } from "./components/Safety.tsx";
 import { States } from "./components/States.tsx";
 import { Walkthrough } from "./components/Walkthrough.tsx";
 import { SECTIONS } from "./lib/sections.ts";
@@ -93,8 +94,24 @@ export function App() {
           <States />
         </Section>
 
+        <Section
+          id="safety"
+          eyebrow="05 — Safety"
+          title="What it is not allowed to do"
+          lede={
+            <p>
+              Each of these is a property with a test behind it, verified by breaking the thing it
+              protects and confirming the exact test failed. A guard that has never failed is a
+              guard nobody has checked.
+            </p>
+          }
+        >
+          <Safety />
+        </Section>
+
         {SECTIONS.filter(
-          (section) => !["review", "repair", "architecture", "states"].includes(section.id),
+          (section) =>
+            !["review", "repair", "architecture", "states", "safety"].includes(section.id),
         ).map((section) => {
           const copy = PLACEHOLDER[section.id];
           if (!copy) return null;
