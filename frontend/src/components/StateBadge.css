@@ -1,0 +1,44 @@
+.state-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4em;
+  padding: 0.15em 0.6em 0.15em 0.45em;
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  line-height: 1.6;
+  white-space: nowrap;
+  border-radius: 999px;
+  border: 1px solid;
+  /* Tinted from the tone colour rather than from a second palette, so the badge
+   * and the chart marks for the same state cannot drift apart. */
+  background: color-mix(in oklab, var(--tone) 12%, transparent);
+  border-color: color-mix(in oklab, var(--tone) 34%, transparent);
+  color: color-mix(in oklab, var(--tone) 72%, var(--ink));
+}
+
+.state-badge[data-size="sm"] {
+  font-size: 0.6875rem;
+  padding-inline: 0.5em 0.35em;
+}
+
+.state-badge__glyph {
+  color: var(--tone);
+  font-weight: 700;
+  font-size: 0.95em;
+}
+
+.state-badge[data-tone="progress"] {
+  --tone: var(--series-1);
+}
+.state-badge[data-tone="good"] {
+  --tone: var(--good);
+}
+.state-badge[data-tone="warning"] {
+  --tone: var(--warning);
+}
+.state-badge[data-tone="critical"] {
+  --tone: var(--critical);
+}
+.state-badge[data-tone="neutral"] {
+  --tone: var(--neutral);
+}

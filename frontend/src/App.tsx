@@ -1,5 +1,6 @@
 import { Colophon, Masthead, Section } from "./components/Chrome.tsx";
 import { Hero } from "./components/Hero.tsx";
+import { Walkthrough } from "./components/Walkthrough.tsx";
 import { SECTIONS } from "./lib/sections.ts";
 
 /** Sections that are not built yet still appear, so the nav and the scroll spy
@@ -23,7 +24,22 @@ export function App() {
       <Masthead />
       <main id="main">
         <Hero />
-        {SECTIONS.map((section) => {
+        <Section
+          id="review"
+          eyebrow="01 — The review"
+          title="What happens when a pull request opens"
+          lede={
+            <p>
+              Ten stages, in order, with what each one logs. The pull request is invented; everything
+              that describes the system — the states, the flags, the metric names, the order — is read
+              off the implementation.
+            </p>
+          }
+        >
+          <Walkthrough />
+        </Section>
+
+        {SECTIONS.filter((section) => section.id !== "review").map((section) => {
           const copy = PLACEHOLDER[section.id];
           if (!copy) return null;
           return <Section key={section.id} id={section.id} eyebrow={copy.eyebrow} title={copy.title} />;

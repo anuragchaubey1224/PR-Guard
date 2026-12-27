@@ -1,0 +1,360 @@
+/* ---- The pull request being reviewed ---- */
+
+.pr-card {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-3) var(--space-4);
+  padding: var(--space-4) var(--space-5);
+  margin-bottom: var(--space-5);
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg) var(--radius-lg) 0 0;
+  border-bottom: none;
+}
+
+.pr-card__mark {
+  width: 28px;
+  height: 28px;
+  flex: none;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: color-mix(in oklab, var(--good) 16%, transparent);
+  color: var(--good);
+}
+
+.pr-card__text {
+  min-width: 0;
+  flex: 1;
+}
+
+.pr-card__title {
+  display: block;
+  font-size: var(--text-base);
+  font-weight: 540;
+  color: var(--ink);
+  line-height: 1.4;
+}
+
+.pr-card__meta {
+  display: block;
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  color: var(--ink-faint);
+  margin-top: 2px;
+}
+
+.pr-card__demo {
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  color: var(--ink-faint);
+  padding: 0.2em 0.6em;
+  border: 1px dashed var(--border);
+  border-radius: 999px;
+  flex: none;
+}
+
+/* ---- The frame ---- */
+
+.walk {
+  display: grid;
+  background: var(--surface-sunken);
+  border: 1px solid var(--border-soft);
+  border-radius: 0 0 var(--radius-lg) var(--radius-lg);
+  overflow: hidden;
+}
+
+@media (width >= 60rem) {
+  .walk {
+    grid-template-columns: minmax(0, 20rem) minmax(0, 1fr);
+  }
+}
+
+/* ---- Left: the stage rail ---- */
+
+.rail {
+  border-bottom: 1px solid var(--border-soft);
+  background: var(--surface);
+  padding: var(--space-3);
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  /* On narrow screens the rail becomes a horizontal scroller so the panel is
+   * not pushed below ten stacked rows. */
+  flex-direction: row;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  /* Without this the rail's fixed-width steps set a floor on the grid column
+   * and the whole page scrolls sideways on a phone. A grid item's default
+   * `min-width: auto` is the single most common cause of that. */
+  min-width: 0;
+}
+
+@media (width >= 60rem) {
+  .rail {
+    flex-direction: column;
+    overflow-x: visible;
+    border-bottom: none;
+    border-right: 1px solid var(--border-soft);
+  }
+}
+
+.rail__step {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--space-3);
+  padding: var(--space-3);
+  border-radius: var(--radius);
+  text-align: start;
+  color: var(--ink-faint);
+  transition:
+    background-color 0.15s var(--ease),
+    color 0.15s var(--ease);
+  flex: none;
+  width: 15rem;
+  position: relative;
+}
+
+@media (width >= 60rem) {
+  .rail__step {
+    width: auto;
+  }
+}
+
+.rail__step:hover {
+  background: var(--surface-raised);
+  color: var(--ink-muted);
+}
+
+.rail__step[aria-selected="true"] {
+  background: var(--surface-raised);
+  color: var(--ink);
+}
+
+.rail__index {
+  flex: none;
+  width: 1.5rem;
+  height: 1.5rem;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  font-family: var(--mono);
+  font-size: 0.6875rem;
+  color: var(--ink-faint);
+  transition:
+    border-color 0.15s var(--ease),
+    background-color 0.15s var(--ease),
+    color 0.15s var(--ease);
+}
+
+.rail__step[aria-selected="true"] .rail__index {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.rail__step[data-done="true"]:not([aria-selected="true"]) .rail__index {
+  border-color: color-mix(in oklab, var(--good) 50%, transparent);
+  color: var(--good);
+}
+
+.rail__body {
+  min-width: 0;
+}
+
+.rail__lane {
+  font-family: var(--mono);
+  font-size: 0.625rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+  display: block;
+  margin-bottom: 1px;
+}
+
+.rail__title {
+  font-size: var(--text-sm);
+  line-height: 1.4;
+  font-weight: 480;
+}
+
+/* ---- Right: the stage detail ---- */
+
+.stage {
+  min-width: 0;
+  padding: var(--space-5);
+  display: flex;
+  flex-direction: column;
+  gap: var(--space-5);
+  /* Fixed height so the panel does not jump as stages of different lengths are
+   * stepped through. The log takes up the slack rather than leaving a void --
+   * a terminal pane with room below its last line is what a terminal looks
+   * like; a gap between two cards is what a layout bug looks like. */
+  min-height: 27rem;
+}
+
+@media (width >= 60rem) {
+  .stage {
+    padding: var(--space-6);
+  }
+}
+
+.stage__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--space-3);
+}
+
+.stage__title {
+  font-size: var(--text-xl);
+  letter-spacing: -0.028em;
+  max-width: 30ch;
+}
+
+.stage__summary {
+  color: var(--ink-muted);
+  max-width: 62ch;
+  margin-top: var(--space-2);
+}
+
+/* ---- The log ---- */
+
+.log {
+  flex: 1;
+  min-width: 0;
+  background: #080a0d;
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius);
+  padding: var(--space-4);
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  line-height: 1.85;
+  overflow-x: auto;
+}
+
+.log__line {
+  display: grid;
+  grid-template-columns: 4rem minmax(0, 1fr);
+  gap: var(--space-3);
+  white-space: pre;
+}
+
+.log__time {
+  color: #4a5361;
+  text-align: right;
+  user-select: none;
+}
+
+.log__text {
+  color: var(--ink-muted);
+}
+
+/* The lines arrive in sequence rather than all at once -- the stage is a thing
+ * that takes time, and a log that appears instantly reads as a screenshot. */
+@media (prefers-reduced-motion: no-preference) {
+  .log__line {
+    animation: log-in 0.22s var(--ease) both;
+  }
+}
+
+@keyframes log-in {
+  from {
+    opacity: 0;
+    transform: translateY(-2px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+
+/* ---- The note ---- */
+
+.because {
+  display: flex;
+  gap: var(--space-3);
+  padding: var(--space-4);
+  background: var(--surface);
+  border: 1px solid var(--border-soft);
+  border-left: 2px solid var(--accent);
+  border-radius: 0 var(--radius) var(--radius) 0;
+}
+
+.because__label {
+  flex: none;
+  font-family: var(--mono);
+  font-size: 0.625rem;
+  letter-spacing: 0.1em;
+  text-transform: uppercase;
+  color: var(--ink-faint);
+  padding-top: 0.28em;
+}
+
+.because__text {
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+  max-width: 62ch;
+}
+
+/* ---- Transport ---- */
+
+.transport {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-4);
+  padding: var(--space-3) var(--space-5);
+  border-top: 1px solid var(--border-soft);
+  background: var(--surface);
+}
+
+.transport__button {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-2);
+  padding: var(--space-2) var(--space-3);
+  font-size: var(--text-sm);
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  color: var(--ink-muted);
+  transition:
+    color 0.15s var(--ease),
+    border-color 0.15s var(--ease);
+}
+
+.transport__button:hover:not(:disabled) {
+  color: var(--ink);
+  border-color: var(--axis);
+}
+
+.transport__button:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.transport__progress {
+  flex: 1;
+  height: 2px;
+  background: var(--border-soft);
+  border-radius: 1px;
+  overflow: hidden;
+}
+
+.transport__bar {
+  height: 100%;
+  background: var(--accent);
+  border-radius: 1px;
+  transition: width 0.3s var(--ease);
+}
+
+.transport__count {
+  font-family: var(--mono);
+  font-size: var(--text-xs);
+  color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+  flex: none;
+}
