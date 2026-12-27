@@ -133,8 +133,16 @@ jobs:
         # The base images are pinned by digest, so this is the step that says when a pinned
         # digest has become one worth moving off. It does not fail the build: a base image
         # advisory is a thing to schedule, not a reason to block an unrelated change.
+        #
+        # Pinned to a commit rather than a tag. A tag is mutable: whoever controls the
+        # action can repoint it, and this step runs in a job that can read the tree. The
+        # comment carries the human-readable version, because the SHA does not.
+        #
+        # `continue-on-error` only covers a step that runs. An action that cannot be
+        # resolved fails the job before any step starts -- which is how the first version
+        # of this line, pinned to a tag that never existed, turned the whole job red.
         continue-on-error: true
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           scan-type: config
           scan-ref: .
