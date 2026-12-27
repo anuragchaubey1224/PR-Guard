@@ -3,6 +3,7 @@ import { Colophon, Masthead, Section } from "./components/Chrome.tsx";
 import { Hero } from "./components/Hero.tsx";
 import { Comment } from "./components/Comment.tsx";
 import { RepairLoop } from "./components/RepairLoop.tsx";
+import { States } from "./components/States.tsx";
 import { Walkthrough } from "./components/Walkthrough.tsx";
 import { SECTIONS } from "./lib/sections.ts";
 
@@ -77,8 +78,23 @@ export function App() {
           <Architecture />
         </Section>
 
+        <Section
+          id="states"
+          eyebrow="04 — States"
+          title="Fifteen states, and why that many"
+          lede={
+            <p>
+              A job's state is the thing every later query believes, so it is enforced where it
+              cannot be argued with: an illegal transition is a failed conditional update, not a
+              code review comment.
+            </p>
+          }
+        >
+          <States />
+        </Section>
+
         {SECTIONS.filter(
-          (section) => !["review", "repair", "architecture"].includes(section.id),
+          (section) => !["review", "repair", "architecture", "states"].includes(section.id),
         ).map((section) => {
           const copy = PLACEHOLDER[section.id];
           if (!copy) return null;
