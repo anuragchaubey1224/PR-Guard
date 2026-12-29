@@ -14,6 +14,7 @@ from typing import Any, Final
 import anthropic
 import httpx2
 import pytest
+from pydantic import ValidationError
 
 from app.agent import llm_client
 from app.agent.llm_client import (
@@ -650,3 +651,92 @@ class TestTheSuiteNeedsNoCredentials:
         # the provider does not accept it.
         assert not re.search(r"-\d{8}$", DEFAULT_MODEL)
         assert llm_client.DEFAULT_MODEL == DEFAULT_MODEL
+
+
+class TestPointingAtSomethingOtherThanAnthropic:
+    """The port is only provider-agnostic if the endpoint is a setting.
+
+    Any gateway that speaks the Anthropic Messages API can serve this system,
+    but the newest fields are not uniformly implemented. `output_config` carries
+    the effort level and the JSON schema the reply is held to, and a gateway
+    that has not implemented it either ignores the field -- so the reply is
+    prose and every parse fails -- or rejects the request outright.
+    """
+
+    def test_the_base_url_is_left_to_the_sdk_when_unset(self) -> None:
+        config = settings()
+        client = AnthropicClient(config, JobBudget.from_settings(config))
+
+        assert config.llm_base_url is None
+        assert client._client.base_url is not None, "the SDK should supply its own default"
+
+    def test_a_configured_base_url_is_used(self) -> None:
+        config = settings(
+            llm_base_url="https://openrouter.ai/api", llm_model="anthropic/claude-haiku-4.5"
+        )
+        client = AnthropicClient(config, JobBudget.from_settings(config))
+
+        assert "openrouter.ai" in str(client._client.base_url)
+
+    def test_a_custom_endpoint_must_name_its_model(self) -> None:
+        """The built-in default is an Anthropic id and 404s anywhere else."""
+        with pytest.raises(ValidationError, match="llm_model must be set"):
+            settings(llm_base_url="https://openrouter.ai/api")
+
+    async def test_output_config_is_dropped_whole_when_unsupported(self) -> None:
+        """Half a structure the endpoint does not implement is worse than none."""
+        client, transport = client_with(
+            [FakeMessage()],
+            llm_supports_output_config=False,
+            llm_base_url="https://openrouter.ai/api",
+            llm_model="anthropic/claude-haiku-4.5",
+        )
+
+        await client.complete(role=AgentRole.ANALYZER, system="s", user="u", max_output_tokens=100)
+
+        assert "output_config" not in transport.messages.requests[0]
+
+    async def test_the_schema_moves_into_the_prompt_when_unsupported(self) -> None:
+        schema: dict[str, object] = {
+            "type": "object",
+            "properties": {"verdict": {"type": "string"}},
+        }
+        client, transport = client_with(
+            [FakeMessage(text='{"verdict": "ok"}')],
+            llm_supports_output_config=False,
+            llm_base_url="https://openrouter.ai/api",
+            llm_model="anthropic/claude-haiku-4.5",
+        )
+
+        await client.complete(
+            role=AgentRole.ANALYZER,
+            system="be careful",
+            user="u",
+            max_output_tokens=100,
+            schema=schema,
+        )
+
+        sent = transport.messages.requests[0]["system"]
+        assert sent.startswith("be careful"), "the original prompt must survive"
+        assert "one JSON object and nothing else" in sent
+        assert '"verdict"' in sent, "the schema itself has to be in there"
+
+    async def test_the_prompt_is_untouched_when_the_schema_is_enforced(self) -> None:
+        """The Anthropic path must not pay for the fallback's existence."""
+        schema: dict[str, object] = {
+            "type": "object",
+            "properties": {"verdict": {"type": "string"}},
+        }
+        client, transport = client_with([FakeMessage(text='{"verdict": "ok"}')])
+
+        await client.complete(
+            role=AgentRole.ANALYZER,
+            system="be careful",
+            user="u",
+            max_output_tokens=100,
+            schema=schema,
+        )
+
+        request = transport.messages.requests[0]
+        assert request["system"] == "be careful"
+        assert request["output_config"]["format"]["schema"] == schema

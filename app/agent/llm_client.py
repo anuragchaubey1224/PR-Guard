@@ -17,6 +17,7 @@ from typing import Any, Final
 
 import anthropic
 
+from app.agent import prompts
 from app.core.config import Settings
 from app.core.exceptions import (
     BudgetExhaustedError,
@@ -173,10 +174,16 @@ class AnthropicClient:
         self._settings = settings
         self._budget = budget
         self._model = settings.llm_model or DEFAULT_MODEL
+        # `base_url` is passed only when configured, so an unset value keeps the SDK's own
+        # default rather than this module having to know what that default is.
+        endpoint: dict[str, Any] = {}
+        if settings.llm_base_url is not None:
+            endpoint["base_url"] = settings.llm_base_url
         self._client = anthropic.AsyncAnthropic(
             api_key=key.get_secret_value(),
             timeout=settings.llm_call_timeout_seconds,
             max_retries=settings.llm_max_attempts - 1,
+            **endpoint,
         )
 
     async def aclose(self) -> None:
@@ -214,16 +221,28 @@ class AnthropicClient:
             "max_tokens": affordable,
             "system": system,
             "messages": [{"role": "user", "content": user}],
-            "output_config": {"effort": self._settings.llm_effort},
         }
-        if schema is not None:
-            # Structured output rather than a tool the model is forced to call: a forced
-            # `tool_choice` is rejected outright by this model, and the schema is what we
-            # actually want enforced.
-            request["output_config"]["format"] = {
-                "type": "json_schema",
-                "schema": schema,
-            }
+
+        if self._settings.llm_supports_output_config:
+            request["output_config"] = {"effort": self._settings.llm_effort}
+            if schema is not None:
+                # Structured output rather than a tool the model is forced to call: a
+                # forced `tool_choice` is rejected outright by this model, and the schema
+                # is what we actually want enforced.
+                request["output_config"]["format"] = {
+                    "type": "json_schema",
+                    "schema": schema,
+                }
+        elif schema is not None:
+            # The endpoint cannot hold the reply to a schema, so the schema is asked for
+            # in words instead. Sent as part of the system prompt rather than the user
+            # message, because the user message carries repository data behind fences and
+            # an instruction belongs outside them.
+            #
+            # `effort` is dropped with the rest of `output_config`: it is one field, and
+            # sending half of a structure an endpoint has not implemented is how a request
+            # fails with an error about something else entirely.
+            request["system"] = system + prompts.schema_instruction(schema)
 
         started = time.monotonic()
         message = await self._send(role, request)

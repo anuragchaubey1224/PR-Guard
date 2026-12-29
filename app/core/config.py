@@ -102,6 +102,19 @@ class Settings(BaseSettings):
     llm_provider: str = "anthropic"
     llm_model: str | None = None
     llm_api_key: SecretStr | None = None
+    # Any endpoint that speaks the Anthropic Messages API: a gateway, a proxy, a local
+    # stand-in. Left unset, the SDK's own default is used. Give the host without the
+    # version segment -- the SDK appends `/v1/messages` itself.
+    llm_base_url: str | None = None
+    # Whether that endpoint understands `output_config`, which carries two things this
+    # system uses: the effort level, and the JSON schema the reply is held to.
+    #
+    # It is a separate switch rather than something inferred from the base URL, because
+    # "is this Anthropic" and "does this gateway implement the newest fields" are
+    # different questions, and a gateway can start supporting them without changing its
+    # address. Turned off, the schema is asked for in the prompt instead and the reply is
+    # parsed and retried rather than enforced -- weaker, and the reason the default is on.
+    llm_supports_output_config: bool = True
     llm_call_timeout_seconds: PositiveFloat = 60.0
     # Attempts in total, not retries after the first. Spent by the provider SDK's own backoff
     # rather than by a loop here: two retry layers multiply, and the product can outlive the
@@ -311,6 +324,21 @@ class Settings(BaseSettings):
             raise ValueError(f"github_token is not permitted in {self.env}; use app credentials")
         if not app_mode:
             raise ValueError("github app credentials are required outside local")
+        return self
+
+    @model_validator(mode="after")
+    def _a_custom_endpoint_names_its_own_model(self) -> Self:
+        """Point somewhere else and you must say what to ask for.
+
+        The built-in default is an Anthropic model id. Gateways publish their own
+        namespaced ids -- `anthropic/claude-haiku-4.5` and the like -- so carrying
+        the default over to a custom endpoint produces a 404 from the provider,
+        which this system reports as a configuration error with no clue in it.
+        """
+        if self.llm_base_url is not None and self.llm_model is None:
+            raise ValueError(
+                "llm_model must be set when llm_base_url is: the default id is Anthropic's"
+            )
         return self
 
     @model_validator(mode="after")
