@@ -9,7 +9,8 @@ pushed to the registry; the host only ever pulls.
 |---|---|---|
 | `/opt/prguard/docker-compose.yml` | The deployment | `rsync`, every deploy |
 | `/opt/prguard/deploy/` | nginx, PostgreSQL and Redis configuration | `rsync`, every deploy |
-| `/opt/prguard/.env` | Every credential | **A person, once. Never by a deploy.** |
+| `/opt/prguard/.env` | Every credential that is a value | **A person, once. Never by a deploy.** |
+| `/opt/prguard/secrets/github-app.pem` | The one credential that is a file | **A person, once. Never by a deploy.** |
 | `/opt/prguard/.env.images` | The two image digests now running | The deploy, every time |
 | `/opt/prguard/deploy/nginx/tls/` | The certificate and key | certbot |
 
@@ -21,8 +22,18 @@ so no failure of this pipeline can overwrite the host's secrets. Both are passed
 
 ```sh
 sudo deploy/host/prepare-host.sh     # swap, sysctl, docker log caps, maintenance cron
-# then write /opt/prguard/.env from .env.example, and obtain a certificate
+
+# Then, by hand, once:
+#   /opt/prguard/.env                      from .env.example
+#   /opt/prguard/secrets/github-app.pem    the GitHub App's private key
+#   a certificate, via certbot
+sudo install -d -m 700 /opt/prguard/secrets
+sudo install -m 600 /path/to/downloaded.pem /opt/prguard/secrets/github-app.pem
 ```
+
+Both live at the top of `/opt/prguard`, not under `deploy/`. The deploy sends `deploy/` with
+`rsync --delete`, so anything placed inside it that is not in the repository is removed on the
+next deployment -- and neither of these is ever in the repository.
 
 `prepare-host.sh` is idempotent and is meant to be re-run after a rebuild or a kernel upgrade.
 

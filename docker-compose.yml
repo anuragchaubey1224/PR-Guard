@@ -26,6 +26,17 @@ x-control-plane: &control-plane
   restart: unless-stopped
   env_file:
     - .env
+  environment:
+    # The deploy writes both digests to `.env.images` and passes it with `--env-file`.
+    # That flag feeds compose's own `${...}` substitution and nothing else, so the value
+    # reaches `image:` but not the process: the worker reads PRGUARD_SANDBOX_IMAGE from
+    # its own environment to know which image to start a sandbox from, and without this
+    # line it never saw the digest the deploy had just pinned.
+    #
+    # Named one at a time rather than by adding `.env.images` to `env_file`, because that
+    # file also carries PRGUARD_IMAGE -- which is for compose, is not a setting, and would
+    # be refused by the unknown-variable guard at startup.
+    PRGUARD_SANDBOX_IMAGE: ${PRGUARD_SANDBOX_IMAGE:-}
   networks:
     - private
   # Nothing in the control plane writes to its own filesystem. The workspace volume is the
@@ -131,6 +142,15 @@ services:
         condition: service_healthy
       migrate:
         condition: service_completed_successfully
+    volumes:
+      # The GitHub App private key, which is a file and not a value: outside local the
+      # settings require App authentication, and the client reads the key off disk. Written
+      # on the host by a person, beside `.env`, and never by a deployment -- `rsync --delete`
+      # in deploy.yml cleans inside `deploy/`, so this directory has to sit above it.
+      #
+      # Mounted here and on the worker, not on the anchor: `migrate` runs alembic and has no
+      # business holding a credential that can comment on a repository.
+      - ./secrets:/run/secrets:ro
     # No port mapping. Nginx reaches it over the private network; the host does not.
     expose:
       - "8000"
@@ -155,6 +175,9 @@ services:
       # Checkouts, wheel caches and dependency trees. A named volume rather than a bind, so
       # the janitor's sweeps and the host's disk accounting are about one place.
       - workspaces:/var/lib/prguard/workspaces
+      # The same key the API reads. Listed again rather than inherited: this service
+      # declares `volumes`, and a YAML merge replaces that list instead of extending it.
+      - ./secrets:/run/secrets:ro
     # The worker itself, not the sandbox it starts: the sandbox's own 256 MB cap is applied
     # per container by the runner, and both have to fit at once.
     mem_limit: 160m

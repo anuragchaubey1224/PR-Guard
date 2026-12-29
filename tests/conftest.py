@@ -38,9 +38,32 @@ from sqlalchemy.ext.asyncio import (
 )
 from sqlalchemy.pool import NullPool
 
+from app.core import config
+from app.core.config import Settings, get_settings
 from app.db.session import Database
 
 PROJECT_ROOT = pathlib.Path(__file__).parents[1]
+
+
+@pytest.fixture(autouse=True)
+def _ignore_a_developers_dotenv(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No test may read the `.env` sitting in the working copy.
+
+    Most of the suite already builds settings with `_env_file=None`, but
+    `get_settings()` is the production entry point and reads the real file.
+    That made the fast tier pass only while nobody had configured the project:
+    create a `.env` to run the thing locally and two tests start failing, with
+    an error about unknown variables that says nothing about why.
+
+    The README promises `clone -> make test` with nothing configured. This keeps
+    the promise true on the second day as well as the first.
+    """
+    monkeypatch.setitem(Settings.model_config, "env_file", None)
+    # The typo guard reads the file itself, through its own module-level default,
+    # so detaching the settings source alone leaves it still reading the working copy.
+    monkeypatch.setattr(config, "ENV_FILE", None)
+    get_settings.cache_clear()
+
 
 DEFAULT_DATABASE_URL = "postgresql+asyncpg://prguard:prguard@127.0.0.1:55433/prguard_test"
 DEFAULT_REDIS_URL = "redis://127.0.0.1:56379/0"

@@ -9,12 +9,13 @@ builds the image and checks the result.
 """
 
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 import pytest
 import yaml
 
+from app.core.config import Settings
 from tests.conftest import PROJECT_ROOT
 
 pytestmark = pytest.mark.unit
@@ -838,3 +839,158 @@ class TestTheSmokeScriptAsksTheRightQuestion:
 
         assert "prguard.owner=prguard" in text
         assert "free -m" in text
+
+
+class TestTheExampleEnvironmentFileIsUsable:
+    """`.env.example` is copied, not read. A mistake in it is inherited silently."""
+
+    def test_no_key_is_defined_twice(self) -> None:
+        """A repeated key is worse than a missing one.
+
+        Both lines look authoritative in an editor, the parser keeps the last,
+        and whoever fills in the first one gets the second one's value with no
+        error anywhere. This file had `PRGUARD_SANDBOX_IMAGE` twice -- a tag on
+        one line and an empty value five lines below it.
+        """
+        lines = (PROJECT_ROOT / ".env.example").read_text().splitlines()
+        keys = [
+            line.split("=", 1)[0]
+            for line in lines
+            if "=" in line and not line.lstrip().startswith("#")
+        ]
+
+        duplicated = sorted({key for key in keys if keys.count(key) > 1})
+        assert not duplicated, f"defined more than once in .env.example: {duplicated}"
+
+    def test_every_key_is_read_by_something(self) -> None:
+        """A key nothing reads is a key somebody will set and then trust."""
+        known = {f"PRGUARD_{name.upper()}" for name in Settings.model_fields}
+        # Read straight from the compose file rather than through Settings.
+        compose_owned = {"POSTGRES_USER", "POSTGRES_PASSWORD", "POSTGRES_DB", "PRGUARD_IMAGE"}
+
+        for line in (PROJECT_ROOT / ".env.example").read_text().splitlines():
+            if "=" not in line or line.lstrip().startswith("#"):
+                continue
+            key = line.split("=", 1)[0]
+            assert key in known or key in compose_owned, (
+                f"{key} in .env.example is not a setting and is not read by compose"
+            )
+
+
+class TestTheAppPrivateKeyCanReachTheProcessesThatNeedIt:
+    """Outside local, App authentication is the only mode the settings accept.
+
+    The client reads the key off disk -- there is no environment-variable form --
+    so a compose file that mounts no key cannot start in staging or production
+    at all. Nothing caught that, because every test either ran in local mode or
+    built its settings in memory.
+    """
+
+    @staticmethod
+    def _compose() -> dict[str, Any]:
+        document = yaml.safe_load((PROJECT_ROOT / "docker-compose.yml").read_text())
+        assert isinstance(document, dict)
+        services = document["services"]
+        assert isinstance(services, dict)
+        return services
+
+    @staticmethod
+    def _key_directory() -> str:
+        """The directory the example documents the key path in.
+
+        Read from the comment rather than from a value, because the three App
+        settings have to be set together or not at all -- filling this one in
+        would make a freshly copied example fail to validate.
+        """
+        text = (PROJECT_ROOT / ".env.example").read_text()
+        match = re.search(r"(/run/secrets/[A-Za-z0-9._-]+\.pem)", text)
+        assert match, ".env.example documents no path for the GitHub App key"
+        return str(PurePosixPath(match.group(1)).parent)
+
+    @pytest.mark.parametrize("service", ["api", "worker"])
+    def test_the_key_directory_is_mounted(self, service: str) -> None:
+        mounts = self._compose()[service].get("volumes") or []
+        target = self._key_directory()
+
+        mounted = [entry for entry in mounts if entry.split(":")[1] == target]
+        assert mounted, f"{service} reads the GitHub App key from {target} and mounts nothing there"
+        assert mounted[0].endswith(":ro"), f"{service} mounts {target} writable"
+
+    def test_the_key_is_not_handed_to_services_that_do_not_call_github(self) -> None:
+        """`migrate` runs alembic. A credential it cannot use is a credential it cannot leak."""
+        mounts = self._compose()["migrate"].get("volumes") or []
+        target = self._key_directory()
+
+        assert not [entry for entry in mounts if entry.split(":")[1] == target], (
+            f"migrate mounts {target} and has no reason to"
+        )
+
+    def test_the_key_directory_survives_a_deployment(self) -> None:
+        """`rsync --delete` cleans inside the paths it is given.
+
+        The key lives beside `.env` at the top of the deployment directory for
+        the same reason `.env` does: the deploy sends `deploy/`, so anything
+        inside `deploy/` is deleted when it is not in the repository -- and the
+        key never is.
+        """
+        host_path = None
+        for entry in self._compose()["api"]["volumes"]:
+            if entry.split(":")[1] == self._key_directory():
+                host_path = entry.split(":")[0]
+        assert host_path is not None
+
+        assert not host_path.startswith("./deploy/"), (
+            f"{host_path} is inside the directory deploy.yml rsyncs with --delete"
+        )
+
+
+class TestTheDigestsTheDeployPinsReachTheProcesses:
+    """`--env-file` and `env_file:` are not the same thing, and the difference is silent.
+
+    The deploy writes both digests to `.env.images` and passes it with
+    `--env-file`, which feeds compose's own `${...}` substitution. That is
+    enough for `image:`, so the control plane runs the right build. It is not
+    enough for `PRGUARD_SANDBOX_IMAGE`, which no `${...}` reads -- the worker
+    takes it from its own environment to know which image to start a sandbox
+    from. It never arrived, so every deployment pinned a sandbox digest the
+    worker could not see.
+    """
+
+    @staticmethod
+    def _service(name: str) -> dict[str, Any]:
+        document = yaml.safe_load((PROJECT_ROOT / "docker-compose.yml").read_text())
+        service = document["services"][name]
+        assert isinstance(service, dict)
+        return service
+
+    @pytest.mark.parametrize("service", ["api", "worker"])
+    def test_the_sandbox_digest_is_put_into_the_environment(self, service: str) -> None:
+        environment = self._service(service).get("environment") or {}
+
+        assert "PRGUARD_SANDBOX_IMAGE" in environment, (
+            f"{service} never receives PRGUARD_SANDBOX_IMAGE, so the digest the deploy "
+            "pins does not reach the process that starts sandboxes"
+        )
+        assert "PRGUARD_SANDBOX_IMAGE" in str(environment["PRGUARD_SANDBOX_IMAGE"]), (
+            "the value must interpolate the variable the deploy writes"
+        )
+
+    def test_the_images_file_is_not_read_wholesale(self) -> None:
+        """`.env.images` also carries PRGUARD_IMAGE, which is not a setting.
+
+        Listing the whole file under `env_file:` would put it in the container's
+        environment, where the unknown-variable guard refuses it and the process
+        will not start. The digest is named one variable at a time instead.
+        """
+        declared = self._service("worker").get("env_file") or []
+        paths = [item["path"] if isinstance(item, dict) else item for item in declared]
+
+        assert ".env.images" not in paths
+
+    def test_the_deploy_writes_what_the_services_read(self) -> None:
+        """The two halves live in different files; nothing but this ties them together."""
+        workflow = (PROJECT_ROOT / ".github" / "workflows" / "deploy.yml").read_text()
+
+        assert "/opt/prguard/.env.images" in workflow
+        for setting in ("PRGUARD_IMAGE=", "PRGUARD_SANDBOX_IMAGE="):
+            assert setting in workflow, f"the deploy no longer writes {setting}"

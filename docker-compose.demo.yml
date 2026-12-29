@@ -1,0 +1,23 @@
+# Demo override: run the control plane on a laptop behind a Cloudflare tunnel.
+#
+# Two differences from the host deployment, and no others:
+#
+#   1. The API is published to the loopback interface, because the tunnel runs on
+#      the host and has to reach it. It is bound to 127.0.0.1, never 0.0.0.0, so
+#      the port is not offered to the local network.
+#   2. nginx and certbot are not started. The tunnel terminates TLS, and nginx's
+#      :80 server redirects everything but the ACME path to https -- a webhook
+#      POST would get a 301, which GitHub records as the delivery result rather
+#      than following.
+#
+# Everything else -- postgres, redis, migrate, worker, the memory limits, the
+# read-only root filesystems, the sandbox -- is the deployment as written.
+#
+# Usage:
+#   docker compose --env-file .env -f docker-compose.yml -f docker-compose.demo.yml \
+#     up -d postgres redis migrate api worker
+
+services:
+  api:
+    ports:
+      - "127.0.0.1:8000:8000"
